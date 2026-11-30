@@ -586,6 +586,13 @@ void SignalingClient::Close() {
                 impl_->conn->shutdown();
                 impl_->conn.reset();
             }
+            // The WS client must die while its loop still lives:
+            // ~WebSocketClientImpl -> ~WebSocketConnectionImpl -> shutdown()
+            // -> invalidateTimer() touches the loop's timer wheel, and if
+            // that destruction waits until ~Impl the worker (and with it
+            // the trantor::EventLoop living on its stack) is already
+            // joined — a dangling-loop read. Run-26 ASan SEGV.
+            impl_->ws.reset();
             loop->queueInLoop([loop] { loop->quit(); });
         });
     }
