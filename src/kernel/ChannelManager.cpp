@@ -1356,7 +1356,12 @@ bool ChannelManager::ValidateConfig(const std::string& type,
             "server_url", "username", "app_password", "watch_tokens",
             "respond_in_dm", "respond_in_group_on_mention",
             "group_mention_trigger", "agent_id", "poll_interval", "stt_url",
-            "delivery_mode"};  // #328 framework-read key
+            "delivery_mode",  // #328 framework-read key
+            // Ticket 114 queueing knobs: framework-read per-arrival
+            // (AgentKernel/MessageQueue); the admin UI writes them on
+            // every channel save, so the allowlist must accept them.
+            "min_response_interval", "aggregation_window_ms",
+            "allow_interjection"};
         for (const auto& key : config.getMemberNames()) {
             if (!kNextcloudKeys.count(key)) {
                 if (error) *error = "Unknown nextcloud channel config key: " + key;

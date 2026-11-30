@@ -75,7 +75,12 @@ bool CallAdapter::ValidateConfigShape(const Json::Value& config,
         "turn_server", "turn_user", "turn_password",
         // Internal-lane fields (spike leg2): auth_mode "internal"
         // bypasses OCS mint/REST join and HMAC-hellos directly.
-        "auth_mode", "server_url", "backend_url", "internal_secret"};
+        "auth_mode", "server_url", "backend_url", "internal_secret",
+        // Ticket 114 queueing knobs: framework-read per-arrival
+        // (AgentKernel/MessageQueue); the admin UI writes them on every
+        // channel save, so the shape check must accept them.
+        "min_response_interval", "aggregation_window_ms",
+        "allow_interjection"};
     for (const auto& key : config.getMemberNames()) {
         if (!kCallsKeys.count(key)) {
             if (error) *error = "Unknown calls channel config key: " + key;
