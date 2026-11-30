@@ -274,8 +274,13 @@ void TestNextcloudConfigAllowlist() {
     good["agent_id"] = "a1b2c3";
     good["poll_interval"] = "30";
     good["stt_url"] = "http://stt:8080";
+    // Ticket 114 queueing knobs: the admin UI writes these three on
+    // every channel save — the allowlist must accept the UI payload.
+    good["min_response_interval"] = "30";
+    good["aggregation_window_ms"] = "1200";
+    good["allow_interjection"] = "true";
     Assert(ChannelManager::ValidateConfig("nextcloud", good, &err),
-           "full known key set should validate: " + err);
+           "full known key set + framework knobs should validate: " + err);
 
     Json::Value typo = good;
     typo["serverurl"] = "https://nextcloud.example.com";  // typo'd key

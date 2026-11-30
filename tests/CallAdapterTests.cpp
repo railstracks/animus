@@ -96,6 +96,15 @@ int main() {
         withAgent["agent_id"] = "default";
         check(CallAdapter::ValidateConfigShape(withAgent, &err),
               "config shape: agent_id (framework key) accepted");
+
+        // Ticket 114 queueing knobs — framework-read, UI always sends.
+        Json::Value withKnobs = good;
+        withKnobs["agent_id"] = "default";
+        withKnobs["min_response_interval"] = "30";
+        withKnobs["aggregation_window_ms"] = "1200";
+        withKnobs["allow_interjection"] = "true";
+        check(CallAdapter::ValidateConfigShape(withKnobs, &err),
+              "config shape: queueing knobs (framework keys) accepted");
     }
 
     // --- SignalingWire: the trickle-candidate shapes that blocked runs
