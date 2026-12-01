@@ -1150,6 +1150,12 @@ void NextcloudAdapter::RunLoop() {
     std::string sttUrl = GetString(rt->config, "stt_url");
     while (!sttUrl.empty() && sttUrl.back() == '/') sttUrl.pop_back();
 
+    // #337-notify: opt-in call lifecycle notices (default false). When on,
+    // call_started / call_ended / call_ended_everyone system messages in
+    // watched rooms become agent notices instead of silent drops.
+    const bool notifyCalls =
+        GetString(rt->config, "notify_calls", "false") == "true";
+
     // Parse watch_tokens
     std::vector<std::string> watchTokens;
     std::string watchTokensJson = GetString(rt->config, "watch_tokens");
@@ -1312,9 +1318,64 @@ void NextcloudAdapter::RunLoop() {
                             std::to_string(conv.lastMsgId));
                     }
 
-                    // Skip system/bot/own messages
+                    // Skip system/bot/own messages. #337-notify: the
+                    // watermark above has already advanced past this message
+                    // — for drops AND notices alike — so a filtered message
+                    // is never re-delivered (unchanged from the pre-#337
+                    // drop behavior). The conversations map holds watched
+                    // rooms only (syncConversationList applies the
+                    // watch_tokens filter), so every room reaching this
+                    // branch is watched.
                     std::string systemMsg = GetString(msg, "systemMessage");
-                    if (!systemMsg.empty()) continue;
+                    if (!systemMsg.empty()) {
+                        const CallNotice notice =
+                            EvaluateCallNotice(systemMsg, notifyCalls, true);
+                        if (notice == CallNotice::None) continue;
+
+                        // One short line carrying the room TOKEN — the
+                        // channels-tool join verb takes the token, not the
+                        // display name — plus the display name and the join
+                        // command itself.
+                        std::string noticePrompt =
+                            "[Nextcloud Talk call notice]\n"
+                            + FormatCallNotice(notice, conv.displayName,
+                                               token);
+
+                        // Same routing/session identity as chat from this
+                        // room (peer:<token> -> nextcloud:{dm|group} session),
+                        // so the notice lands in the conversation that can
+                        // act on it.
+                        Json::Value noticeMeta;
+                        Json::Value noticeOrigin;
+                        noticeOrigin["modality"] = "event";
+                        if (!isDm(conv.type))
+                            noticeOrigin["channel"] = conv.displayName;
+                        noticeMeta["origin"] = noticeOrigin;
+                        noticeMeta["room_token"] = token;
+                        noticeMeta["chat_type"] =
+                            isDm(conv.type) ? "dm" : "group";
+                        noticeMeta["event"] =
+                            notice == CallNotice::Started ? "call_started"
+                                                          : "call_ended";
+                        // A call-started notice must not sit behind an
+                        // aggregation window or a response cooldown — the
+                        // kernel dispatch path honors this flag by routing
+                        // straight to the session (queue lane skipped).
+                        noticeMeta["bypass_queue"] = true;
+                        Json::StreamWriterBuilder nwb;
+                        nwb["indentation"] = "";
+
+                        Dispatch("peer:" + token, noticePrompt,
+                                 isDm(conv.type) ? "nextcloud:dm"
+                                                 : "nextcloud:group",
+                                 Json::writeString(nwb, noticeMeta));
+
+                        ALOG_DEBUG("nextcloud", "Call notice ("
+                                  << systemMsg << ") in " << conv.displayName
+                                  << " (token=" << token
+                                  << ", id=" << msgId << ")");
+                        continue; // system messages never take the chat path
+                    }
                     std::string actorType = GetString(msg, "actorType");
                     if (actorType == "bots") continue;
                     std::string actorId = GetString(msg, "actorId");
@@ -1531,6 +1592,48 @@ std::string EncodeDavPath(const std::string& path) {
     return out;
 }
 }  // namespace
+
+// static
+NextcloudAdapter::CallNotice NextcloudAdapter::EvaluateCallNotice(
+        const std::string& systemMessage,
+        bool notifyCalls,
+        bool roomWatched) {
+    // Talk emits call lifecycle as system messages; identifiers verified
+    // in the installed spreed app (call_started is sent with a silent flag
+    // — never filter on visibility). Only these three become notices;
+    // call_missed / call_left and every other system identifier keep the
+    // drop behavior (per #337-notify scope: start/end only, no missed/left
+    // semantics of their own).
+    if (!notifyCalls || !roomWatched) return CallNotice::None;
+    if (systemMessage == "call_started") return CallNotice::Started;
+    if (systemMessage == "call_ended"
+        || systemMessage == "call_ended_everyone") {
+        return CallNotice::Ended;
+    }
+    return CallNotice::None;
+}
+
+// static
+std::string NextcloudAdapter::FormatCallNotice(
+        CallNotice kind,
+        const std::string& displayName,
+        const std::string& roomToken) {
+    // One short line. The room TOKEN is the actionable part: the channels
+    // tool join verb (plugin "calls", action "join") takes the token, not
+    // the display name — the notice must hand the agent exactly what the
+    // join call needs.
+    if (kind == CallNotice::Started) {
+        return "A call started in \"" + displayName
+            + "\" (room token " + roomToken + "). You can join with the "
+              "channels tool (plugin \"calls\", action \"join\", room \""
+            + roomToken + "\").";
+    }
+    if (kind == CallNotice::Ended) {
+        return "The call in \"" + displayName + "\" (room token "
+            + roomToken + ") ended.";
+    }
+    return {};
+}
 
 // static
 bool NextcloudAdapter::DetectVoiceNote(const Json::Value& msg,

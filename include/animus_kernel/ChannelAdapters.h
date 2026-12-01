@@ -244,6 +244,26 @@ public:
                                 std::string& fileName,
                                 std::string& mimetype);
 
+    // #337-notify: call lifecycle notices. Talk emits call_started /
+    // call_ended / call_ended_everyone as system messages the poll loop
+    // used to drop unconditionally (watermark still advanced). With
+    // notify_calls=true (opt-in, default false), watched rooms forward
+    // those three identifiers to the agent as a notice carrying the room
+    // TOKEN — the channels-tool join verb takes the token, not the display
+    // name. call_missed / call_left and every other system identifier keep
+    // the drop behavior. Pure seam: the poll loop has no message-injection
+    // seam, so the identifier+config -> notice-or-drop decision is a
+    // fixture-tested static (DetectVoiceNote pattern).
+    enum class CallNotice { None, Started, Ended };
+
+    static CallNotice EvaluateCallNotice(const std::string& systemMessage,
+                                         bool notifyCalls,
+                                         bool roomWatched);
+
+    static std::string FormatCallNotice(CallNotice kind,
+                                        const std::string& displayName,
+                                        const std::string& roomToken);
+
     // #324 acceptance fix (Nov 18): DAV GET candidate targets for a shared
     // file name, from a received-shares JSON array. Composer-sent voice
     // notes arrive as the sender's per-room FOLDER share (room share type

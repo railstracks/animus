@@ -1357,6 +1357,10 @@ bool ChannelManager::ValidateConfig(const std::string& type,
             "respond_in_dm", "respond_in_group_on_mention",
             "group_mention_trigger", "agent_id", "poll_interval", "stt_url",
             "delivery_mode",  // #328 framework-read key
+            // #337-notify: opt-in call lifecycle notices — call_started /
+            // call_ended / call_ended_everyone in watched rooms are
+            // forwarded to the agent (default false).
+            "notify_calls",
             // Ticket 114 queueing knobs: framework-read per-arrival
             // (AgentKernel/MessageQueue); the admin UI writes them on
             // every channel save, so the allowlist must accept them.
