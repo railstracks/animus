@@ -1682,7 +1682,26 @@ bool AgentKernel::Start(const KernelConfig& config, std::string* error) {
                 }
             }
 
-            if ((interval > 0 || aggregationWindowMs > 0) && m_messageQueue) {
+            // #337-notify: adapters can flag an arrival as time-critical
+            // (call-started notices). Queueing lanes — aggregation windows
+            // and response cooldowns — exist to batch conversation turns;
+            // a call notice that sits behind them defeats its purpose (the
+            // call may be over before the agent learns it started), so the
+            // flag routes the arrival straight to the session.
+            bool bypassQueue = false;
+            {
+                Json::Value meta;
+                Json::CharReaderBuilder rb;
+                std::istringstream ms(metadata);
+                std::string metaErr;
+                if (Json::parseFromStream(rb, ms, &meta, &metaErr)
+                    && meta.isObject()) {
+                    bypassQueue = meta.get("bypass_queue", false).asBool();
+                }
+            }
+
+            if ((interval > 0 || aggregationWindowMs > 0) && m_messageQueue
+                && !bypassQueue) {
                 // Sender label for queued aggregates (#150/#173): the shared
                 // parse seam (top-level author_handle/author, then
                 // origin.user). Empty metadata → empty label → bare
