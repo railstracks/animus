@@ -1,0 +1,980 @@
+// CallAdapterJoinTests — #360 offline gates for the public-lane
+// (hello-v2) call join: the seat enters Talk's CALL partition, or the
+// join fails. A seat that is only in the room is never reported joined.
+//
+// Loopback only. The adapter's real HttpClient and SignalingClient run
+// against two fakes on 127.0.0.1: a tiny Talk OCS server (signaling
+// settings, room join answering four Set-Cookie lines, call join) and a
+// hand-rolled signaling WebSocket (HTTP upgrade + frame codec, the
+// ConnectionSupervisorTests pattern) that answers hello -> room. The
+// wire is what gets asserted: request order, where the Cookie header is
+// and is not, flags, Basic auth, and the teardown after a refused call
+// join.
+//
+// No credentials: the seat's user/app password and every cookie value
+// below are invented strings.
+//
+// Run: ctest -R CallAdapterJoinTests --output-on-failure
+
+#include "animus_kernel/ChannelAdapters.h"
+#include "animus_kernel/ChannelContext.h"
+#include "animus_kernel/ChannelHelpers.h"  // Base64EncodeStr
+#include "animus_kernel/ChannelManager.h"  // ChannelRouter
+#include "animus_kernel/ChannelState.h"
+#include "animus_kernel/tools/HttpClient.h"
+
+#include <json/json.h>
+#include <openssl/sha.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <streambuf>
+#include <string>
+#include <thread>
+#include <vector>
+
+using animus::kernel::CallAdapter;
+using animus::kernel::ChannelContext;
+using animus::kernel::ChannelRouter;
+using animus::kernel::ChannelState;
+using animus::kernel::HttpClient;
+using namespace std::chrono_literals;
+
+namespace {
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    std::cout << (ok ? "[ok] " : "[FAIL] ") << what << "\n";
+    if (!ok) ++failures;
+}
+
+bool Has(const std::string& haystack, const std::string& needle) {
+    return haystack.find(needle) != std::string::npos;
+}
+
+bool StartsWith(const std::string& s, const std::string& prefix) {
+    return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool EndsWith(const std::string& s, const std::string& suffix) {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+std::string Lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+std::string ToJson(const Json::Value& v) {
+    Json::StreamWriterBuilder w;
+    w.settings_["indentation"] = "";
+    return Json::writeString(w, v);
+}
+
+Json::Value Parse(const std::string& s) {
+    Json::CharReaderBuilder rb;
+    Json::Value v;
+    std::istringstream ss(s);
+    std::string err;
+    Json::parseFromStream(rb, ss, &v, &err);
+    return v;
+}
+
+// Reads that answer "missing" instead of throwing: a malformed frame must
+// fail its check, not the run.
+std::string StrAt(const Json::Value& v, const char* key) {
+    if (!v.isObject() || !v.isMember(key) || !v[key].isString()) return std::string();
+    return v[key].asString();
+}
+
+int IntAt(const Json::Value& v, const char* key, int def) {
+    if (!v.isObject() || !v.isMember(key) || !v[key].isIntegral()) return def;
+    return v[key].asInt();
+}
+
+template <typename Pred>
+bool WaitUntil(Pred pred, std::chrono::milliseconds timeout = 5000ms,
+               std::chrono::milliseconds step = 10ms) {
+    const auto start = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - start < timeout) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(step);
+    }
+    return pred();
+}
+
+// ALOG writes to std::cerr; capture it for one join so the lines an
+// operator would see can be asserted.
+class LogCapture {
+public:
+    LogCapture() : saved_(std::cerr.rdbuf(buf_.rdbuf())) {}
+    ~LogCapture() { std::cerr.rdbuf(saved_); }
+    LogCapture(const LogCapture&) = delete;
+    LogCapture& operator=(const LogCapture&) = delete;
+    std::string str() const { return buf_.str(); }
+
+private:
+    std::ostringstream buf_;
+    std::streambuf* saved_;
+};
+
+const std::string kUser = "seat-test";
+const std::string kPassword = "not-a-real-app-password";
+// base64("seat-test:not-a-real-app-password"), spelled out so the check
+// shares no code with the adapter.
+const std::string kBasicAuth = "Basic c2VhdC10ZXN0Om5vdC1hLXJlYWwtYXBwLXBhc3N3b3Jk";
+const std::string kHelloToken = "fixture-hello-token";
+// Marker in every fake cookie value: none of them may reach a log line.
+const std::string kSecret = "SECRET";
+
+const std::string kSettingsPath =
+    "/ocs/v2.php/apps/spreed/api/v3/signaling/settings";
+const std::string kRoomPrefix = "/ocs/v2.php/apps/spreed/api/v4/room/";
+const std::string kRoomJoinSuffix = "/participants/active";
+const std::string kCallPrefix = "/ocs/v2.php/apps/spreed/api/v4/call/";
+
+// Talk's room-join shape: the four cookie names seen live on Dec 3 2026
+// (the instance-id-named PHP session cookie excepted), values invented.
+// `n` is the room-join counter, so every join has its own values.
+std::string RoomJoinCookies(int n) {
+    const std::string s = std::to_string(n);
+    std::string out;
+    out += "Set-Cookie: oc_sessionPassphrase=" + kSecret + "passphrase" + s +
+           "; path=/; secure; HttpOnly\r\n";
+    out += "Set-Cookie: __Host-nc_sameSiteCookielax=" + kSecret + "lax" + s +
+           "; path=/; secure; SameSite=lax\r\n";
+    out += "Set-Cookie: __Host-nc_sameSiteCookiestrict=" + kSecret + "strict" + s +
+           "; path=/; secure; SameSite=strict\r\n";
+    out += "Set-Cookie: ocinstTest0001=" + kSecret + "session" + s +
+           "; path=/; secure; HttpOnly\r\n";
+    return out;
+}
+
+// What the adapter must send after room join `n`: the four name=value
+// pairs, attributes dropped, wire order kept. Spelled out by hand.
+std::string ExpectedCookieHeader(int n) {
+    const std::string s = std::to_string(n);
+    return "oc_sessionPassphrase=" + kSecret + "passphrase" + s +
+           "; __Host-nc_sameSiteCookielax=" + kSecret + "lax" + s +
+           "; __Host-nc_sameSiteCookiestrict=" + kSecret + "strict" + s +
+           "; ocinstTest0001=" + kSecret + "session" + s;
+}
+
+std::string RoomSession(int n) { return "roomsess-" + std::to_string(n); }
+
+// Binds a loopback listener on an ephemeral port (nothing to pick, no
+// collisions). Returns the port, 0 on failure; *fd receives the socket.
+uint16_t ListenLoopback(int* fd) {
+    const int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return 0;
+    int yes = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    socklen_t len = sizeof(addr);
+    if (bind(s, reinterpret_cast<sockaddr*>(&addr), len) != 0 ||
+        getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) != 0 ||
+        listen(s, 8) != 0) {
+        close(s);
+        return 0;
+    }
+    *fd = s;
+    return ntohs(addr.sin_port);
+}
+
+// Header value of a raw request by lower-cased name ("" when absent).
+std::string HeaderValue(const std::string& raw, const std::string& lowerName) {
+    size_t pos = raw.find("\r\n");
+    if (pos == std::string::npos) return std::string();
+    pos += 2;  // past the request line
+    for (;;) {
+        const size_t eol = raw.find("\r\n", pos);
+        if (eol == std::string::npos || eol == pos) break;  // end of headers
+        const std::string line = raw.substr(pos, eol - pos);
+        pos = eol + 2;
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        if (Lower(line.substr(0, colon)) != lowerName) continue;
+        size_t v = colon + 1;
+        while (v < line.size() && line[v] == ' ') ++v;
+        return line.substr(v);
+    }
+    return std::string();
+}
+
+// ---------------------------------------------------------------------------
+// Fake Talk (OCS): one request at a time, every request recorded
+// ---------------------------------------------------------------------------
+
+struct SeenRequest {
+    std::string method;
+    std::string path;   // request target
+    std::string body;
+    std::map<std::string, std::string> headers;  // names lower-cased
+};
+
+std::string Header(const SeenRequest& r, const std::string& lowerName) {
+    const auto it = r.headers.find(lowerName);
+    return it == r.headers.end() ? std::string() : it->second;
+}
+
+struct OcsServer {
+    std::atomic<int> callJoinStatus{200};         // answer to POST .../call/<room>
+    std::atomic<bool> dropCallJoin{false};        // hang up on it instead: transport failure
+    std::atomic<bool> roomJoinSetsCookies{true};  // the four Set-Cookie lines
+    std::atomic<int> roomJoins{0};
+    std::atomic<int> wsPort{0};
+
+    ~OcsServer() { Stop(); }
+
+    bool Start() {
+        int fd = -1;
+        port_ = ListenLoopback(&fd);
+        if (port_ == 0) return false;
+        listenFd_ = fd;
+        running_ = true;
+        thread_ = std::thread([this] { Loop(); });
+        return true;
+    }
+
+    void Stop() {
+        if (!running_.exchange(false)) return;
+        const int fd = listenFd_.exchange(-1);
+        if (fd >= 0) {
+            shutdown(fd, SHUT_RDWR);
+            close(fd);
+        }
+        if (thread_.joinable()) thread_.join();
+    }
+
+    uint16_t Port() const { return port_; }
+
+    std::vector<SeenRequest> Requests() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return requests_;
+    }
+
+private:
+    void Loop() {
+        while (running_) {
+            const int c = accept(listenFd_, nullptr, nullptr);
+            if (c < 0) break;
+            Handle(c);
+            close(c);
+        }
+    }
+
+    static std::string OcsBody(int statuscode, const char* status,
+                               const Json::Value& data, const char* message) {
+        Json::Value root;
+        root["ocs"]["meta"]["status"] = status;
+        root["ocs"]["meta"]["statuscode"] = statuscode;
+        root["ocs"]["meta"]["message"] = message;
+        root["ocs"]["data"] = data;
+        return ToJson(root);
+    }
+
+    std::string Answer(const SeenRequest& req, int* status,
+                       std::string* setCookies) const {
+        if (req.path == kSettingsPath) {
+            // A cookie ONLY this response sets: the jar is built from the
+            // room join, so this one must not travel.
+            *setCookies =
+                "Set-Cookie: oc_settingsOnly=" + kSecret + "settingsOnly; path=/\r\n";
+            Json::Value data;
+            data["server"] = "ws://127.0.0.1:" + std::to_string(wsPort.load()) +
+                             "/standalone-signaling";
+            data["helloAuthParams"]["2.0"]["token"] = kHelloToken;
+            return OcsBody(200, "ok", data, "OK");
+        }
+        if (StartsWith(req.path, kRoomPrefix) && EndsWith(req.path, kRoomJoinSuffix)) {
+            const int n = roomJoins.load();
+            if (roomJoinSetsCookies) *setCookies = RoomJoinCookies(n);
+            Json::Value data;
+            data["participantType"] = 1;
+            data["sessionId"] = RoomSession(n);
+            return OcsBody(200, "ok", data, "OK");
+        }
+        if (StartsWith(req.path, kCallPrefix)) {
+            *status = callJoinStatus.load();
+            if (*status == 200) return OcsBody(200, "ok", Json::Value(), "OK");
+            return OcsBody(*status, "failure", Json::Value(), "Not found");
+        }
+        *status = 404;
+        return OcsBody(404, "failure", Json::Value(), "Not found");
+    }
+
+    void Handle(int fd) {
+        char buf[8192];
+        std::string raw;
+        while (raw.find("\r\n\r\n") == std::string::npos) {
+            const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) return;  // client vanished
+            raw.append(buf, static_cast<size_t>(n));
+        }
+        const size_t lineEnd = raw.find("\r\n");
+        const size_t headerEnd = raw.find("\r\n\r\n") + 4;
+
+        SeenRequest req;
+        const std::string requestLine = raw.substr(0, lineEnd);
+        const size_t sp1 = requestLine.find(' ');
+        const size_t sp2 = requestLine.find(' ', sp1 + 1);
+        req.method = requestLine.substr(0, sp1);
+        req.path = requestLine.substr(sp1 + 1, sp2 - sp1 - 1);
+
+        size_t contentLength = 0;
+        size_t pos = lineEnd + 2;
+        while (pos + 1 < headerEnd) {
+            const size_t eol = raw.find("\r\n", pos);
+            const std::string h = raw.substr(pos, eol - pos);
+            pos = eol + 2;
+            const size_t colon = h.find(':');
+            if (colon == std::string::npos) continue;
+            const std::string name = Lower(h.substr(0, colon));
+            size_t v = colon + 1;
+            while (v < h.size() && h[v] == ' ') ++v;
+            req.headers[name] = h.substr(v);
+            if (name == "content-length") {
+                contentLength =
+                    static_cast<size_t>(std::strtoull(h.c_str() + v, nullptr, 10));
+            }
+        }
+        while (raw.size() < headerEnd + contentLength) {
+            const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            raw.append(buf, static_cast<size_t>(n));
+        }
+        req.body = raw.substr(headerEnd, contentLength);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            requests_.push_back(req);
+        }
+
+        if (dropCallJoin && StartsWith(req.path, kCallPrefix)) return;  // no answer at all
+        if (StartsWith(req.path, kRoomPrefix) && EndsWith(req.path, kRoomJoinSuffix)) {
+            ++roomJoins;
+        }
+        int status = 200;
+        std::string setCookies;
+        const std::string body = Answer(req, &status, &setCookies);
+        const char* reason = status == 200 ? "OK" : status == 404 ? "Not Found" : "Status";
+        const std::string resp =
+            "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\n"
+            "Content-Type: application/json\r\n" + setCookies +
+            "Content-Length: " + std::to_string(body.size()) + "\r\n"
+            "Connection: close\r\n\r\n" + body;
+        send(fd, resp.data(), resp.size(), 0);
+    }
+
+    mutable std::mutex mutex_;
+    std::vector<SeenRequest> requests_;
+    std::atomic<bool> running_{false};
+    std::atomic<int> listenFd_{-1};
+    std::thread thread_;
+    uint16_t port_{0};
+};
+
+// ---------------------------------------------------------------------------
+// Fake signaling server: HTTP upgrade + a minimal frame codec. Records the
+// upgrade request, every text frame, and how the connection ended.
+// ---------------------------------------------------------------------------
+
+std::string Sha1Base64(const std::string& in) {
+    unsigned char digest[20];
+    SHA1(reinterpret_cast<const unsigned char*>(in.data()), in.size(), digest);
+    return animus::kernel::channel_detail::Base64EncodeStr(
+        std::string(reinterpret_cast<char*>(digest), 20));
+}
+
+struct SignalingFake {
+    // One signaling connection, as the server saw it.
+    struct Conn {
+        std::string upgrade;             // the raw HTTP upgrade request
+        std::vector<std::string> texts;  // client text frames, in order
+        std::vector<std::string> tail;   // how it ended, in order: "close" (WS close frame), "eof"
+    };
+
+    ~SignalingFake() { Stop(); }
+
+    bool Start() {
+        int fd = -1;
+        port_ = ListenLoopback(&fd);
+        if (port_ == 0) return false;
+        listenFd_ = fd;
+        running_ = true;
+        acceptThread_ = std::thread([this] { AcceptLoop(); });
+        return true;
+    }
+
+    void Stop() {
+        if (!running_.exchange(false)) return;
+        const int fd = listenFd_.exchange(-1);
+        if (fd >= 0) {
+            shutdown(fd, SHUT_RDWR);
+            close(fd);
+        }
+        // The accept thread owns clientThread_ while it runs: join it first.
+        if (acceptThread_.joinable()) acceptThread_.join();
+        JoinClient();
+    }
+
+    uint16_t Port() const { return port_; }
+
+    std::vector<Conn> Conns() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return conns_;
+    }
+
+private:
+    void Mark(size_t index, const char* what) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        conns_[index].tail.push_back(what);
+    }
+
+    // One client at a time: closes the previous socket and joins its thread.
+    void JoinClient() {
+        const int fd = clientFd_.exchange(-1);
+        if (fd >= 0) {
+            shutdown(fd, SHUT_RDWR);
+            close(fd);
+        }
+        if (clientThread_.joinable()) clientThread_.join();
+    }
+
+    void AcceptLoop() {
+        while (running_) {
+            const int fd = accept(listenFd_, nullptr, nullptr);
+            if (fd < 0) break;
+            JoinClient();
+            size_t index;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                index = conns_.size();
+                conns_.emplace_back();
+            }
+            clientFd_ = fd;
+            clientThread_ = std::thread([this, fd, index] { ClientLoop(fd, index); });
+        }
+    }
+
+    static void SendFrame(int fd, const std::string& text) {
+        std::string frame;
+        frame += static_cast<char>(0x81);
+        if (text.size() < 126) {
+            frame += static_cast<char>(text.size());
+        } else if (text.size() < 65536) {
+            frame += static_cast<char>(126);
+            frame += static_cast<char>((text.size() >> 8) & 0xFF);
+            frame += static_cast<char>(text.size() & 0xFF);
+        } else {
+            frame += static_cast<char>(127);
+            for (int i = 7; i >= 0; --i) {
+                frame += static_cast<char>((text.size() >> (8 * i)) & 0xFF);
+            }
+        }
+        frame += text;
+        send(fd, frame.data(), frame.size(), 0);
+    }
+
+    // Server side of the standalone-signaling handshake: hello -> hello
+    // (session id), room -> room. Anything else is left alone.
+    static void Script(int fd, const std::string& payload, int connNumber) {
+        const Json::Value f = Parse(payload);
+        if (!f.isObject() || !f["id"].isString()) return;
+        const std::string type = StrAt(f, "type");
+        Json::Value reply;
+        reply["id"] = f["id"];
+        if (type == "hello") {
+            reply["type"] = "hello";
+            reply["hello"]["version"] = "2.0";
+            reply["hello"]["sessionid"] = "sigsess-" + std::to_string(connNumber);
+            reply["hello"]["resumeid"] = "resume-" + std::to_string(connNumber);
+            SendFrame(fd, ToJson(reply));
+        } else if (type == "room") {
+            reply["type"] = "room";
+            reply["room"]["roomid"] = f["room"]["roomid"];
+            SendFrame(fd, ToJson(reply));
+        }
+    }
+
+    void ClientLoop(int fd, size_t index) {
+        // Close exactly once: whoever wins the compare-and-exchange closes.
+        auto drop = [this, fd] {
+            int expected = fd;
+            if (clientFd_.compare_exchange_strong(expected, -1)) close(fd);
+        };
+
+        // --- the HTTP upgrade request, answered 101 ---
+        std::string req;
+        char buf[4096];
+        size_t headerEnd = std::string::npos;
+        while ((headerEnd = req.find("\r\n\r\n")) == std::string::npos) {
+            const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) return drop();
+            req.append(buf, static_cast<size_t>(n));
+        }
+        headerEnd += 4;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            conns_[index].upgrade = req.substr(0, headerEnd);
+        }
+        const std::string accept =
+            Sha1Base64(HeaderValue(req, "sec-websocket-key") +
+                       "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        const std::string resp =
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+        if (send(fd, resp.data(), resp.size(), 0) < 0) return drop();
+        SendFrame(fd, R"({"type":"welcome","welcome":{"version":"1.0"}})");
+
+        // --- frame loop: decode the client's (masked) frames ---
+        std::string pending = req.substr(headerEnd);
+        for (;;) {
+            bool closed = false;
+            while (pending.size() >= 2 && !closed) {
+                const unsigned char b0 = static_cast<unsigned char>(pending[0]);
+                const unsigned char b1 = static_cast<unsigned char>(pending[1]);
+                const bool masked = (b1 & 0x80) != 0;
+                uint64_t len = b1 & 0x7F;
+                size_t headerLen = 2;
+                if (len == 126) {
+                    if (pending.size() < 4) break;
+                    len = (static_cast<uint64_t>(static_cast<unsigned char>(pending[2])) << 8) |
+                          static_cast<unsigned char>(pending[3]);
+                    headerLen = 4;
+                } else if (len == 127) {
+                    if (pending.size() < 10) break;
+                    len = 0;
+                    for (int i = 0; i < 8; ++i) {
+                        len = (len << 8) | static_cast<unsigned char>(pending[2 + i]);
+                    }
+                    headerLen = 10;
+                }
+                const size_t maskLen = masked ? 4 : 0;
+                if (pending.size() < headerLen + maskLen + len) break;  // rest still coming
+                std::string payload =
+                    pending.substr(headerLen + maskLen, static_cast<size_t>(len));
+                if (masked) {
+                    for (size_t i = 0; i < payload.size(); ++i) {
+                        payload[i] = static_cast<char>(
+                            payload[i] ^ pending[headerLen + (i % 4)]);
+                    }
+                }
+                pending.erase(0, headerLen + maskLen + static_cast<size_t>(len));
+
+                const unsigned char opcode = b0 & 0x0F;
+                if (opcode == 0x8) {  // close
+                    Mark(index, "close");
+                    closed = true;
+                } else if (opcode == 0x9) {  // ping -> pong
+                    std::string pong;
+                    pong += static_cast<char>(0x8A);
+                    pong += static_cast<char>(payload.size());
+                    pong += payload;
+                    send(fd, pong.data(), pong.size(), 0);
+                } else if (opcode == 0x1) {  // text
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        conns_[index].texts.push_back(payload);
+                    }
+                    Script(fd, payload, static_cast<int>(index));
+                }
+            }
+            if (closed) break;
+            const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) {
+                Mark(index, "eof");
+                break;
+            }
+            pending.append(buf, static_cast<size_t>(n));
+        }
+        drop();
+    }
+
+    mutable std::mutex mutex_;
+    std::vector<Conn> conns_;
+    std::atomic<bool> running_{false};
+    std::atomic<int> listenFd_{-1};
+    std::atomic<int> clientFd_{-1};
+    std::thread acceptThread_;
+    std::thread clientThread_;
+    uint16_t port_{0};
+};
+
+// ---------------------------------------------------------------------------
+// Fixture: both fakes + the real adapter, armed on the public lane
+// ---------------------------------------------------------------------------
+
+struct Fixture {
+    SignalingFake ws;
+    OcsServer ocs;
+    HttpClient http;
+    ChannelRouter router;
+    ChannelContext ctx{http, nullptr, router};
+    CallAdapter adapter{ctx};
+
+    bool started = false;
+    std::string startError;
+    std::string baseUrl;
+
+    Fixture() {
+        // Both fakes are loopback, which HttpClient refuses by default.
+        http.SetAllowPrivateAddresses(true);
+        if (!ws.Start() || !ocs.Start()) {
+            startError = "a loopback fake could not bind";
+            return;
+        }
+        ocs.wsPort = ws.Port();
+        baseUrl = "http://127.0.0.1:" + std::to_string(ocs.Port());
+
+        ChannelState state;
+        state.name = "test-calls";
+        state.type = "calls";
+        state.config = Json::Value(Json::objectValue);
+        state.config["nextcloud_url"] = baseUrl;
+        state.config["username"] = kUser;
+        state.config["app_password"] = kPassword;
+        state.config["join_policy"] = "manual";
+        started = adapter.Start(state, &startError);
+    }
+};
+
+struct JoinOutcome {
+    bool joined = false;
+    std::string error;
+    std::string log;
+};
+
+JoinOutcome RunJoin(Fixture& f, const std::string& room) {
+    JoinOutcome out;
+    LogCapture capture;
+    out.joined = f.adapter.JoinCall(room, &out.error);
+    out.log = capture.str();
+    return out;
+}
+
+std::vector<SeenRequest> Since(const Fixture& f, size_t base) {
+    const auto all = f.ocs.Requests();
+    return std::vector<SeenRequest>(all.begin() + std::min(base, all.size()),
+                                    all.end());
+}
+
+// The teardown is synchronous on the seat; the fake sees the close on its
+// own thread.
+bool WaitForClose(const Fixture& f, size_t connIndex) {
+    return WaitUntil([&] {
+        const auto conns = f.ws.Conns();
+        return conns.size() > connIndex && !conns[connIndex].tail.empty();
+    });
+}
+
+void CheckShape(const SeenRequest& r, const std::string& method,
+                const std::string& path, const std::string& label) {
+    check(r.method == method && r.path == path,
+          label + " is " + method + " " + path +
+              " (got " + r.method + " " + r.path + ")");
+    check(Header(r, "authorization") == kBasicAuth,
+          label + " carries Basic auth (the seat's app password)");
+    check(Header(r, "ocs-apirequest") == "true",
+          label + " carries OCS-APIRequest: true");
+}
+
+// The public lane's REST shape: settings, room join, call join — in that
+// order and nothing else. False when the triple is not there.
+bool CheckRestTriple(const std::vector<SeenRequest>& reqs, const std::string& room,
+                     const std::string& label) {
+    if (reqs.size() != 3) {
+        std::string saw;
+        for (const auto& r : reqs) saw += " " + r.method + " " + r.path + ";";
+        check(false, label + ": exactly three REST requests — settings, room join, "
+                           "call join (got " + std::to_string(reqs.size()) + ":" + saw + ")");
+        return false;
+    }
+    check(true, label + ": exactly three REST requests — settings, room join, call join");
+    CheckShape(reqs[0], "GET", kSettingsPath, label + " #1 settings");
+    CheckShape(reqs[1], "POST", kRoomPrefix + room + kRoomJoinSuffix,
+               label + " #2 room join");
+    CheckShape(reqs[2], "POST", kCallPrefix + room, label + " #3 call join");
+    return true;
+}
+
+void CheckCallJoin(const SeenRequest& req, int n, const std::string& label) {
+    const std::string cookie = Header(req, "cookie");
+    check(cookie == ExpectedCookieHeader(n),
+          label + " carries the room join's four cookies as one Cookie header — "
+                 "name=value only, wire order (got: " + cookie + ")");
+    check(req.body == "{\"flags\":3}",
+          label + ": body is {\"flags\":3} (IN_CALL | WITH_AUDIO; got " + req.body + ")");
+    check(Header(req, "content-type") == "application/json",
+          label + ": Content-Type: application/json");
+}
+
+// After a refused call join or a leave: no call left, and the wire shows
+// the adapter's own leave — in-call 0, then bye, then the connection is
+// closed.
+void CheckTornDown(const Fixture& f, size_t connIndex, const std::string& label) {
+    const Json::Value st = f.adapter.CallStatus();
+    check(!st["in_call"].asBool() && st["room"].asString().empty(),
+          label + ": CallStatus shows no call (in_call false, room empty)");
+    const auto conns = f.ws.Conns();
+    if (conns.size() <= connIndex) {
+        check(false, label + ": signaling connection " + std::to_string(connIndex) +
+                         " was never made");
+        return;
+    }
+    const auto& conn = conns[connIndex];
+    check(!conn.tail.empty(),
+          label + ": the connection is closed (close frame or EOF seen by the "
+                  "signaling server)");
+    std::string saw;
+    for (const auto& t : conn.texts) saw += " " + StrAt(Parse(t), "type") + ";";
+    if (conn.texts.size() != 4) {
+        check(false, label + ": wire is hello, room, in-call 0, bye (got " +
+                          std::to_string(conn.texts.size()) + " text frames:" + saw + ")");
+        return;
+    }
+    check(true, label + ": wire is hello, room, in-call 0, bye");
+    const Json::Value incall = Parse(conn.texts[2]);
+    check(StrAt(incall, "type") == "internal" &&
+              IntAt(incall["internal"]["incall"], "incall", -1) == 0,
+          label + ": the in-call flags are cleared (0) on the wire first");
+    check(StrAt(Parse(conn.texts[3]), "type") == "bye",
+          label + ": then the graceful bye");
+}
+
+// ---------------------------------------------------------------------------
+// Scenarios
+// ---------------------------------------------------------------------------
+
+// The Dec 2 2026 failure: Talk answers the call join with 404. Before the
+// fix the adapter logged a warning and reported "Call joined".
+void ScenarioRefused(Fixture& f) {
+    std::cout << "\n-- the call join is refused (HTTP 404): the join fails and "
+                 "the seat is torn down\n";
+    f.ocs.callJoinStatus = 404;
+    const size_t base = f.ocs.Requests().size();
+    const size_t connIndex = f.ws.Conns().size();
+    const int n = f.ocs.roomJoins.load() + 1;
+
+    const JoinOutcome out = RunJoin(f, "room404");
+    check(!out.joined, "404: call.join reports failure");
+    check(Has(out.error, "call join failed: Talk REST joinCall returned HTTP 404"),
+          "404: the error names the step and the status: " + out.error);
+
+    const auto reqs = Since(f, base);
+    if (CheckRestTriple(reqs, "room404", "404")) {
+        CheckCallJoin(reqs[2], n, "404 call join");
+    }
+
+    check(Has(out.log, "[ERROR] [calls] REST joinCall failed (HTTP 404)"),
+          "404: error-level log line carrying the status");
+    check(!Has(out.log, "Call joined"),
+          "404: no 'Call joined' for a seat that is only in the room");
+    check(!Has(out.log, "stays room-only"), "404: the room-only warning is gone");
+    check(!Has(out.log, kSecret), "404: no cookie value in the log");
+    check(!Has(out.log, kPassword), "404: the app password is not in the log");
+
+    check(WaitForClose(f, connIndex), "404: the connection was closed after the refusal");
+    CheckTornDown(f, connIndex, "404");
+}
+
+void ScenarioAccepted(Fixture& f) {
+    std::cout << "\n-- the call join succeeds (HTTP 200): the seat is in the call\n";
+    f.ocs.callJoinStatus = 200;
+    const size_t base = f.ocs.Requests().size();
+    const size_t connIndex = f.ws.Conns().size();
+    const int n = f.ocs.roomJoins.load() + 1;
+
+    const JoinOutcome out = RunJoin(f, "room200");
+    check(out.joined, "200: call.join reports success" +
+                          (out.error.empty() ? std::string() : " — " + out.error));
+
+    const auto reqs = Since(f, base);
+    if (CheckRestTriple(reqs, "room200", "200")) {
+        check(!reqs[0].headers.count("cookie"),
+              "200: no Cookie header on the settings request");
+        check(!reqs[1].headers.count("cookie"),
+              "200: no Cookie header on the room join — it is the request that "
+              "creates them");
+        CheckCallJoin(reqs[2], n, "200 call join");
+        check(!Has(Header(reqs[2], "cookie"), kSecret + "settingsOnly"),
+              "200: a cookie only the settings response set is not forwarded");
+    }
+
+    const Json::Value st = f.adapter.CallStatus();
+    check(st["in_call"].asBool() && st["room"].asString() == "room200" &&
+              st["state"].asString() == "Joined",
+          "200: CallStatus = in call, room room200, signaling Joined");
+
+    const auto conns = f.ws.Conns();
+    if (conns.size() != connIndex + 1) {
+        check(false, "200: one signaling connection for the join (got " +
+                         std::to_string(conns.size() - connIndex) + ")");
+    } else {
+        const auto& c = conns[connIndex];
+        check(Has(c.upgrade, "GET /standalone-signaling/spreed HTTP/1.1"),
+              "200: the signaling join goes to the settings' server + /spreed (unchanged)");
+        check(HeaderValue(c.upgrade, "cookie").empty() &&
+                  !Has(Lower(c.upgrade), Lower(kSecret)),
+              "200: no Cookie header, no cookie value on the WebSocket handshake");
+        if (c.texts.size() != 2) {
+            check(false, "200: signaling wire is hello, then room (got " +
+                             std::to_string(c.texts.size()) + " text frames)");
+        } else {
+            const Json::Value hello = Parse(c.texts[0]);
+            check(StrAt(hello, "type") == "hello" &&
+                      StrAt(hello["hello"], "version") == "2.0" &&
+                      StrAt(hello["hello"]["auth"], "type") == "client" &&
+                      StrAt(hello["hello"]["auth"]["params"], "token") == kHelloToken &&
+                      StrAt(hello["hello"]["auth"], "url") == f.baseUrl,
+                  "200: signaling hello is the hello-v2 seat auth (token + backend url "
+                      "from settings)");
+            const Json::Value room = Parse(c.texts[1]);
+            check(StrAt(room, "type") == "room" &&
+                      StrAt(room["room"], "roomid") == "room200" &&
+                      StrAt(room["room"], "sessionid") == RoomSession(n),
+                  "200: the signaling join is pinned to the REST room session");
+        }
+    }
+
+    check(Has(out.log, "Call entered via REST joinCall (flags=3, 4 cookies)"),
+          "200: log says the call was entered, with the cookie count");
+    check(Has(out.log, "Call joined: room200"),
+          "200: log says Call joined — and only now");
+    check(!Has(out.log, "[ERROR]"), "200: no error-level line");
+    check(!Has(out.log, kSecret), "200: no cookie value in the log");
+    check(!Has(out.log, kPassword), "200: the app password is not in the log");
+
+    std::string err;
+    check(f.adapter.LeaveCall(&err),
+          "200: call.leave succeeds" + (err.empty() ? std::string() : " — " + err));
+    check(WaitForClose(f, connIndex), "200: the leave closed the signaling connection");
+    CheckTornDown(f, connIndex, "200 leave");
+}
+
+// A failed join must not wedge the seat, and its cookies must not leak
+// into the next call.
+void ScenarioReusableSeat(Fixture& f) {
+    std::cout << "\n-- after a refused call join the seat is reusable; the next "
+                 "join sends only its own room join's cookies\n";
+    f.ocs.callJoinStatus = 404;
+    const size_t connA = f.ws.Conns().size();
+    const int nA = f.ocs.roomJoins.load() + 1;
+    const JoinOutcome first = RunJoin(f, "roomA");
+    check(!first.joined, "reuse: the first join is refused");
+    check(WaitForClose(f, connA), "reuse: the failed join's connection closed");
+    CheckTornDown(f, connA, "reuse (failed join)");
+
+    f.ocs.callJoinStatus = 200;
+    const size_t base = f.ocs.Requests().size();
+    const size_t connB = f.ws.Conns().size();
+    const int nB = f.ocs.roomJoins.load() + 1;
+    const JoinOutcome second = RunJoin(f, "roomB");
+    check(second.joined, "reuse: the next join is not refused as 'already in a call'" +
+                             (second.error.empty() ? std::string()
+                                                   : " — " + second.error));
+    const auto reqs = Since(f, base);
+    if (CheckRestTriple(reqs, "roomB", "reuse")) {
+        const std::string cookie = Header(reqs[2], "cookie");
+        check(nB != nA && cookie == ExpectedCookieHeader(nB),
+              "reuse: the next call join carries its own room join's cookies (got: " +
+                  cookie + ")");
+        check(!Has(cookie, kSecret + "passphrase" + std::to_string(nA)),
+              "reuse: none of the failed join's cookie values is resent");
+    }
+
+    std::string err;
+    check(f.adapter.LeaveCall(&err), "reuse: call.leave succeeds");
+    check(WaitForClose(f, connB), "reuse: the leave closed the connection");
+    CheckTornDown(f, connB, "reuse leave");
+}
+
+// No cookies from the room join: no Cookie header at all — never an
+// empty one.
+void ScenarioNoCookies(Fixture& f) {
+    std::cout << "\n-- a room join that sets no cookies: no Cookie header is sent\n";
+    f.ocs.callJoinStatus = 200;
+    f.ocs.roomJoinSetsCookies = false;
+    const size_t base = f.ocs.Requests().size();
+    const size_t connIndex = f.ws.Conns().size();
+
+    const JoinOutcome out = RunJoin(f, "roombare");
+    f.ocs.roomJoinSetsCookies = true;
+    check(out.joined, "no cookies: the join completes when Talk answers 200" +
+                          (out.error.empty() ? std::string() : " — " + out.error));
+    const auto reqs = Since(f, base);
+    if (CheckRestTriple(reqs, "roombare", "no cookies")) {
+        check(!reqs[2].headers.count("cookie"),
+              "no cookies: the call join has no Cookie header (never an empty one)");
+    }
+
+    std::string err;
+    check(f.adapter.LeaveCall(&err), "no cookies: call.leave succeeds");
+    check(WaitForClose(f, connIndex), "no cookies: the leave closed the connection");
+    CheckTornDown(f, connIndex, "no cookies leave");
+}
+
+// No answer at all: status 0 is a transport verdict, and the join still
+// fails — with the cause named.
+void ScenarioTransportFailure(Fixture& f) {
+    std::cout << "\n-- the call join gets no answer: the join fails with the cause "
+                 "named\n";
+    f.ocs.dropCallJoin = true;
+    const size_t connIndex = f.ws.Conns().size();
+    const JoinOutcome out = RunJoin(f, "roomdrop");
+    f.ocs.dropCallJoin = false;
+    check(!out.joined, "no answer: call.join reports failure");
+    check(Has(out.error, "call join failed: Talk REST joinCall returned HTTP 0 - ") &&
+              Has(out.error, "HTTP request failed:"),
+          "no answer: the error names status 0 and the transport cause: " + out.error);
+    check(Has(out.log, "[ERROR] [calls] REST joinCall failed (HTTP 0 - HTTP request failed:"),
+          "no answer: error-level log line with status 0 and the cause");
+    check(!Has(out.log, "Call joined"), "no answer: no 'Call joined'");
+    check(WaitForClose(f, connIndex), "no answer: the connection was closed");
+    CheckTornDown(f, connIndex, "no answer");
+}
+
+} // namespace
+
+int main() {
+    Fixture f;
+    if (!f.started) {
+        std::cout << "[FAIL] fixture up: " << f.startError << "\n";
+        return 1;
+    }
+    check(true, "fixture: fake Talk + fake signaling listening on loopback, adapter "
+                "armed on the public lane");
+
+    ScenarioRefused(f);
+    ScenarioAccepted(f);
+    ScenarioReusableSeat(f);
+    ScenarioNoCookies(f);
+    ScenarioTransportFailure(f);
+
+    if (failures > 0) {
+        std::cout << "CALL ADAPTER JOIN TESTS FAILED (" << failures << ")\n";
+        return 1;
+    }
+    std::cout << "ALL CALL ADAPTER JOIN TESTS PASSED\n";
+    return 0;
+}

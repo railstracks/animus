@@ -383,9 +383,10 @@ bool CallAdapter::JoinCall(const std::string& roomToken, std::string* error) {
     std::string authHeader;
     std::string nextcloudUrl;
     // Two auth lanes: "internal" (spike leg2 — HMAC hello, call-capable
-    // today) and hello-v2 (Q9 OCS-minted seat — REST joinCall is closed
-    // to API clients on this Talk: InjectionMiddleware resolves the
-    // participant session from the PHP session store, cookies only).
+    // today) and hello-v2 (Q9 OCS-minted seat). The hello-v2 lane enters
+    // the call through Talk's REST joinCall, which resolves the
+    // participant from the PHP session store — the session the room join
+    // created and its cookies carry (#360).
     const bool internalMode =
         GetString(m_config, "auth_mode") == "internal";
     {
@@ -419,6 +420,13 @@ bool CallAdapter::JoinCall(const std::string& roomToken, std::string* error) {
     std::string server;       // signaling server base (both lanes)
     std::string roomSession;  // v2: REST-pinned Talk room session
     std::string v2Token;      // v2: OCS-minted hello-2.0 JWT
+    // v2: the per-call cookie jar — the room join's cookies as a Cookie
+    // header value. Local to the join: the only request that needs them
+    // is the call join in step 4 (the adapter makes no REST room-leave
+    // request), so they never outlive this call, let alone reach the
+    // next one. Values are never logged.
+    std::string cookieHeader;
+    size_t cookieCount = 0;   // v2: Set-Cookie lines the room join sent
     if (!internalMode) {
         // 1) OCS settings → hello-v2 JWT + signaling server URL (v3
         //    route — v1 is gone in Talk 25+, live-proven #335).
@@ -466,6 +474,13 @@ bool CallAdapter::JoinCall(const std::string& roomToken, std::string* error) {
             if (error) *error = "no room session from REST join";
             return false;
         }
+        // The room join also starts the PHP session that owns that room
+        // session, and its id rides back as cookies. Keep them for the
+        // call join in step 4: Talk's joinCall looks the participant up
+        // by this session and answers 404 without it (#360). Built from
+        // every Set-Cookie line; values are never logged.
+        cookieHeader = BuildCookieHeader(joinResp.set_cookie_headers);
+        cookieCount = joinResp.set_cookie_headers.size();
     } else {
         // Internal lane (spike leg2, live-proven): direct HMAC hello —
         // no OCS mint, no REST join; the backend resolves the seat by
@@ -563,12 +578,15 @@ bool CallAdapter::JoinCall(const std::string& roomToken, std::string* error) {
     //    (hub.go:2995 session.SetInCall); flags 3 = IN_CALL|WITH_AUDIO.
     //    Internal sessions also auto-enter in-call at hello time
     //    (clientsession.go:195) unless they declare internal-incall.
-    //    Hello-v2: REST joinCall (browser path) — CLOSED to API seats
-    //    on this Talk: InjectionMiddleware resolves the participant
-    //    session from the PHP session store (TalkSession::
-    //    getSessionForRoom, cookies only); Basic auth can never satisfy
-    //    it, so joinCall 404s at the !Session check. Kept as
-    //    documentation; the seat joins the ROOM but not the call.
+    //    Hello-v2: REST joinCall — the browser's own path, flags 3.
+    //    Talk resolves the participant from its PHP session store
+    //    (InjectionMiddleware -> TalkSession::getSessionForRoom). That
+    //    session is the one the room join created and the session cookie
+    //    carries: with those cookies resent the call join answers 200
+    //    (Dec 3 2026 probe: participantFlags 1, hasCall true); without
+    //    them it is 404 at the !Session check (Dec 2 2026). A seat that
+    //    is in the room but not in the call gets no media, so any other
+    //    status fails the join (#360) instead of degrading to room-only.
     if (internalMode) {
         m_client->SetInCall(3);
     } else {
@@ -580,15 +598,31 @@ bool CallAdapter::JoinCall(const std::string& roomToken, std::string* error) {
         callReq.headers["Accept"] = "application/json";
         callReq.headers["Authorization"] = authHeader;
         callReq.headers["Content-Type"] = "application/json";
+        if (!cookieHeader.empty()) callReq.headers["Cookie"] = cookieHeader;
         callReq.body = "{\"flags\":3}";
         auto callResp = m_ctx.httpClient.Execute(callReq);
         if (callResp.status_code != 200) {
-            ALOG_WARNING("calls", "REST joinCall failed ("
-                        << callResp.status_code
-                        << ") — seat stays room-only: " << roomToken);
-        } else {
-            ALOG_INFO("calls", "Call entered via REST joinCall (flags=3)");
+            // Status 0 is a transport verdict, not Talk's answer; the
+            // named cause rides callResp.error.
+            const std::string why =
+                callResp.status_code == 0 && !callResp.error.empty()
+                    ? " - " + callResp.error
+                    : std::string();
+            ALOG_ERROR("calls", "REST joinCall failed (HTTP "
+                        << callResp.status_code << why << ") — leaving "
+                        << roomToken << " (" << cookieCount
+                        << " cookies from the room join)");
+            // The undo is the adapter's own leave path — the #357 close
+            // order (media flush, in-call 0, close) — as after a failed
+            // signaling join.
+            LeaveCall(nullptr);
+            if (error) *error =
+                "call join failed: Talk REST joinCall returned HTTP " +
+                std::to_string(callResp.status_code) + why;
+            return false;
         }
+        ALOG_INFO("calls", "Call entered via REST joinCall (flags=3, "
+                  << cookieCount << " cookies)");
     }
     {
         std::lock_guard<std::mutex> lock(m_mutex);
