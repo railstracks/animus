@@ -1176,6 +1176,41 @@ void NextcloudAdapter::RunLoop() {
     };
     std::unordered_map<std::string, ConvState> conversations;
 
+    // The account's user id: resolved once (GET /ocs/v2.php/cloud/user) and
+    // retried at room-sync cadence while it is still unknown. `username`
+    // above is the LOGIN name — for an account that logs in with its e-mail
+    // address it never equals the user id Talk puts in `actorId` and in
+    // mention `messageParameters[].id`, which left own posts un-skipped.
+    // While the id is unresolved the comparisons stay login-name-only (the
+    // old behavior) and the log says so. Never logs the credential, the
+    // login name or the response body.
+    std::string userId;
+    auto resolveUserId = [&]() -> bool {
+        HttpClient::Request req;
+        req.method = "GET";
+        req.url = serverUrl + "/ocs/v2.php/cloud/user?format=json";
+        req.headers["Accept"] = "application/json";
+        req.headers["OCS-APIREQUEST"] = "true";
+        req.headers["Authorization"] = authHeader;
+        req.follow_redirects = false;
+
+        const auto resp = m_ctx.httpClient.Execute(req);
+        const std::string resolved =
+            NextcloudAdapter::ParseUserIdentity(resp.status_code, resp.body);
+        if (resolved.empty()) {
+            ALOG_WARNING("nextcloud", "User id unresolved for "
+                         << rt->channel_name << " (" << resp.status_code
+                         << ") - own messages are skipped by login name only");
+            return false;
+        }
+        userId = resolved;
+        ALOG_DEBUG("nextcloud", "User id resolved for " << rt->channel_name
+                  << " (it "
+                  << (userId == username ? "equals" : "differs from")
+                  << " the login name)");
+        return true;
+    };
+
     auto syncConversationList = [&]() -> bool {
         HttpClient::Request req;
         req.method = "GET";
@@ -1241,6 +1276,7 @@ void NextcloudAdapter::RunLoop() {
         return true;
     };
 
+    resolveUserId();
     syncConversationList();
     auto lastRoomSync = std::chrono::steady_clock::now();
     const auto roomSyncInterval = std::chrono::seconds(60);
@@ -1250,6 +1286,7 @@ void NextcloudAdapter::RunLoop() {
             auto now = std::chrono::steady_clock::now();
 
             if (now - lastRoomSync > roomSyncInterval) {
+                if (userId.empty()) resolveUserId();
                 if (syncConversationList())
                     rt->consecutive_errors = 0;
                 else
@@ -1379,7 +1416,7 @@ void NextcloudAdapter::RunLoop() {
                     std::string actorType = GetString(msg, "actorType");
                     if (actorType == "bots") continue;
                     std::string actorId = GetString(msg, "actorId");
-                    if (actorId == username) continue;
+                    if (IsSelfId(actorId, username, userId)) continue;
 
                     std::string messageText = GetString(msg, "message");
                     if (messageText.empty()) continue;
@@ -1402,7 +1439,8 @@ void NextcloudAdapter::RunLoop() {
                             const Json::Value& p = mentionParams[key];
                             if (p.isObject()
                                 && p.get("type", "").asString() == "user"
-                                && p.get("id", "").asString() == username)
+                                && IsSelfId(p.get("id", "").asString(),
+                                            username, userId))
                                 mentionedViaParams = true;
                         }
                     }
@@ -1444,7 +1482,8 @@ void NextcloudAdapter::RunLoop() {
                             const Json::Value& p = mentionParams[key];
                             if (!p.isObject()) continue;
                             const bool isUs = p.get("type", "").asString() == "user"
-                                && p.get("id", "").asString() == username;
+                                && IsSelfId(p.get("id", "").asString(),
+                                            username, userId);
                             const std::string token = "{" + key + "}";
                             const std::string repl =
                                 isUs ? std::string()
@@ -1662,6 +1701,33 @@ bool NextcloudAdapter::DetectVoiceNote(const Json::Value& msg,
         return !fileName.empty();
     }
     return false;
+}
+
+std::string NextcloudAdapter::ParseUserIdentity(int statusCode,
+                                                const std::string& body) {
+    // OCS identity payload: {"ocs":{"meta":{...},"data":{"id":"<user id>",
+    // displayname, e-mail, quota, ...}}}. Key names are lower-case on the
+    // wire (live, Dec 3 2026). The status gate comes first: OCS error payloads
+    // also carry a data member (an empty array).
+    if (statusCode != 200) return std::string();
+    const Json::Value root = ParseJson(body);
+    if (!root.isObject() || !root.isMember("ocs")) return std::string();
+    const Json::Value& ocs = root["ocs"];
+    if (!ocs.isObject() || !ocs.isMember("data")) return std::string();
+    const Json::Value& data = ocs["data"];
+    if (!data.isObject()) return std::string();
+    const Json::Value id = data.get("id", Json::Value(""));
+    return id.isString() ? id.asString() : std::string();
+}
+
+bool NextcloudAdapter::IsSelfId(const std::string& id,
+                                const std::string& loginName,
+                                const std::string& userId) {
+    // The empty-id guard also covers an unresolved user id: with both
+    // empty, a parameter that carries no id would compare equal to the
+    // account.
+    if (id.empty()) return false;
+    return id == loginName || id == userId;
 }
 
 std::string NextcloudAdapter::FetchSharedFileBytes(

@@ -1475,6 +1475,23 @@ if(ANIMUS_BUILD_TESTS)
     )
     add_test(NAME NextcloudCallNoticeTests COMMAND animus_nextcloud_call_notice_tests)
 
+    # #337 follow-up, own-message skip by user id: offline unit gates for the
+    # account-identity seam — the /cloud/user payload -> user id parse, and
+    # the login-name-or-user-id self test the Talk poll loop applies to own
+    # messages and own mentions.
+    add_executable(animus_nextcloud_own_message_tests
+      tests/NextcloudOwnMessageTests.cpp
+    )
+    target_link_libraries(animus_nextcloud_own_message_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_nextcloud_own_message_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_nextcloud_own_message_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME NextcloudOwnMessageTests COMMAND animus_nextcloud_own_message_tests)
+
     # #360: BuildCookieHeader — the pure cookie-jar builder the calls
     # adapter uses on the public lane (Talk sets several cookies on a
     # room join; the call join needs them all, without attributes).

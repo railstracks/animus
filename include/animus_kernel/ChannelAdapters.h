@@ -236,6 +236,31 @@ public:
     using PollerAdapterBase::PollerAdapterBase;
     void SendReply(const ChannelReplyTarget& target, const std::string& text) override;
 
+    // Own messages and own mentions, by user id. Nextcloud binds an app
+    // password to the login name it was created under, and that login name
+    // can be the account's e-mail address while Talk puts the user id on
+    // the wire (`actorId`, and `messageParameters[].id` for mentions). A
+    // login-name-only comparison then never matches: the seat re-read its
+    // own posts. The poll loop resolves the user id once
+    // (GET /ocs/v2.php/cloud/user) and keeps the login-name match too.
+    // Public statics — the poll loop has no message-injection seam
+    // (DetectVoiceNote pattern).
+    //
+    // ParseUserIdentity: the user id from a `GET /ocs/v2.php/cloud/user`
+    // response. Empty on anything but a 200 whose payload carries a
+    // non-empty string `ocs.data.id` — the caller then keeps the
+    // login-name-only behavior and says so in the log.
+    static std::string ParseUserIdentity(int statusCode,
+                                         const std::string& body);
+
+    // IsSelfId: true when `id` names the account itself — its user id, or
+    // the login name it authenticates with (the two are equal unless the
+    // account logs in with its e-mail address). An empty `id` is never
+    // self, including while the user id is unresolved.
+    static bool IsSelfId(const std::string& id,
+                         const std::string& loginName,
+                         const std::string& userId);
+
     // #324 voice inbound: true when a chat payload is a voice note
     // (messageType=voice-message) or an audio/* file share. Out-params carry
     // the file name + mimetype for the fetch/STT path. Public static —
