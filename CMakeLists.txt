@@ -970,6 +970,26 @@ if(ANIMUS_BUILD_TESTS)
       )
       add_test(NAME CallAdapterTests COMMAND animus_call_adapter_tests)
 
+      # #360: the public-lane (hello-v2) call join against loopback fakes
+      # — a tiny Talk OCS server and a hand-rolled signaling WebSocket.
+      # The real HttpClient + SignalingClient run, so the wire is what is
+      # asserted: request order, where the Cookie header is and is not,
+      # flags, Basic auth, and the teardown after a refused call join.
+      add_executable(animus_call_adapter_join_tests
+        tests/CallAdapterJoinTests.cpp
+      )
+      find_package(OpenSSL REQUIRED)
+      target_link_libraries(animus_call_adapter_join_tests PRIVATE
+        animus_kernel jsoncpp_lib OpenSSL::Crypto)
+      target_include_directories(animus_call_adapter_join_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${JSONCPP_INCLUDE_DIRS}
+      )
+      set_target_properties(animus_call_adapter_join_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+      )
+      add_test(NAME CallAdapterJoinTests COMMAND animus_call_adapter_join_tests)
+
       # #337: audio-in pipeline offline gates (pure helpers, segmentation
       # state machine, junk filters — deterministic VAD/STT stubs).
       add_executable(animus_audio_in_pipeline_tests
@@ -1454,6 +1474,22 @@ if(ANIMUS_BUILD_TESTS)
       RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
     )
     add_test(NAME NextcloudCallNoticeTests COMMAND animus_nextcloud_call_notice_tests)
+
+    # #360: BuildCookieHeader — the pure cookie-jar builder the calls
+    # adapter uses on the public lane (Talk sets several cookies on a
+    # room join; the call join needs them all, without attributes).
+    add_executable(animus_cookie_header_tests
+      tests/CookieHeaderTests.cpp
+    )
+    target_link_libraries(animus_cookie_header_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_cookie_header_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_cookie_header_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME CookieHeaderTests COMMAND animus_cookie_header_tests)
 
     add_executable(animus_crypto_utils_tests
       tests/CryptoUtilsTests.cpp

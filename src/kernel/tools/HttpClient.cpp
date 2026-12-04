@@ -1,6 +1,7 @@
 #include "animus_kernel/tools/HttpClient.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <sstream>
@@ -19,9 +20,17 @@ size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
     return totalSize;
 }
 
+// Where the header callback files what it reads. `headers` is keyed by
+// lower-cased name, so a header that repeats keeps only its last line
+// there; every Set-Cookie line is also kept on its own, in wire order.
+struct HeaderSink {
+    std::map<std::string, std::string>* headers;
+    std::vector<std::string>* setCookies;
+};
+
 // Header callback — collects response headers into a map.
 size_t HeaderCallback(char* buffer, size_t size, size_t nitems, void* userdata) {
-    auto* headers = static_cast<std::map<std::string, std::string>*>(userdata);
+    auto* sink = static_cast<HeaderSink*>(userdata);
     size_t totalSize = size * nitems;
     std::string line(buffer, totalSize);
 
@@ -36,10 +45,19 @@ size_t HeaderCallback(char* buffer, size_t size, size_t nitems, void* userdata) 
         std::string value = line.substr(colonPos + 2);
         // Convert header key to lowercase for consistent lookup
         std::transform(key.begin(), key.end(), key.begin(), ::tolower);
-        (*headers)[key] = value;
+        if (key == "set-cookie") sink->setCookies->push_back(value);
+        (*sink->headers)[key] = value;
     }
 
     return totalSize;
+}
+
+std::string TrimWhitespace(const std::string& s) {
+    const auto notSpace = [](unsigned char c) { return !std::isspace(c); };
+    const auto begin = std::find_if(s.begin(), s.end(), notSpace);
+    if (begin == s.end()) return std::string();
+    const auto end = std::find_if(s.rbegin(), s.rend(), notSpace).base();
+    return std::string(begin, end);
 }
 
 // Simple glob pattern matching for URL allowlist/denylist.
@@ -155,8 +173,10 @@ HttpClient::Response HttpClient::Execute(const Request& request) {
 
     // Response headers
     std::map<std::string, std::string> responseHeaders;
+    std::vector<std::string> responseSetCookies;
+    HeaderSink headerSink{&responseHeaders, &responseSetCookies};
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, HeaderCallback);
-    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &responseHeaders);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &headerSink);
 
     // User-Agent
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "Animus/1.0");
@@ -199,11 +219,60 @@ HttpClient::Response HttpClient::Execute(const Request& request) {
 
     response.body = std::move(responseBody);
     response.headers = std::move(responseHeaders);
+    response.set_cookie_headers = std::move(responseSetCookies);
 
     curl_slist_free_all(headerList);
     curl_easy_cleanup(curl);
 
     return response;
+}
+
+// ============================================================================
+// Cookie header
+// ============================================================================
+
+std::string BuildCookieHeader(
+    const std::vector<std::string>& setCookieValues) {
+    // One slot per name, in the order the name was first set; a later
+    // line for a known name overwrites its value in place.
+    std::vector<std::string> names;
+    std::vector<std::string> pairs;
+    for (const std::string& raw : setCookieValues) {
+        std::string line = TrimWhitespace(raw);
+        // Accept a whole header line as well as the bare value.
+        static const std::string kPrefix = "set-cookie:";
+        if (line.size() > kPrefix.size() &&
+            std::equal(kPrefix.begin(), kPrefix.end(), line.begin(),
+                       [](char a, char b) {
+                           return static_cast<unsigned char>(a) ==
+                                  std::tolower(static_cast<unsigned char>(b));
+                       })) {
+            line = TrimWhitespace(line.substr(kPrefix.size()));
+        }
+        // The pair ends at the first ';'; everything after it is an
+        // attribute (Path, Secure, HttpOnly, SameSite, Expires, ...).
+        const auto semi = line.find(';');
+        const std::string pair =
+            TrimWhitespace(semi == std::string::npos ? line : line.substr(0, semi));
+        const auto eq = pair.find('=');
+        if (eq == std::string::npos) continue; // no name=value pair
+        const std::string name = TrimWhitespace(pair.substr(0, eq));
+        if (name.empty()) continue;
+        const std::string nameValue = name + "=" + TrimWhitespace(pair.substr(eq + 1));
+        const auto slot = std::find(names.begin(), names.end(), name);
+        if (slot == names.end()) {
+            names.push_back(name);
+            pairs.push_back(nameValue);
+        } else {
+            pairs[static_cast<size_t>(slot - names.begin())] = nameValue;
+        }
+    }
+    std::string out;
+    for (const std::string& nv : pairs) {
+        if (!out.empty()) out += "; ";
+        out += nv;
+    }
+    return out;
 }
 
 // ============================================================================
