@@ -990,6 +990,28 @@ if(ANIMUS_BUILD_TESTS)
       )
       add_test(NAME CallAdapterJoinTests COMMAND animus_call_adapter_join_tests)
 
+      # 2026-12-04 email poll-fallback replay incident: adapter-level gates
+      # through the REAL EmailAdapter and a REAL AgentConfigStore against a
+      # loopback fake mail server (listing, single-message and inbox
+      # endpoints, plus a scriptable websocket). A persisted cursor, advanced
+      # and saved before every dispatch on both transports, is what keeps a
+      # poll pass from dispatching anything already accounted: own sent mail
+      # never, the inbox's existing mail never, nothing twice.
+      add_executable(animus_email_poll_fallback_tests
+        tests/EmailPollFallbackTests.cpp
+      )
+      find_package(OpenSSL REQUIRED)
+      target_link_libraries(animus_email_poll_fallback_tests PRIVATE
+        animus_kernel jsoncpp_lib OpenSSL::Crypto)
+      target_include_directories(animus_email_poll_fallback_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${JSONCPP_INCLUDE_DIRS}
+      )
+      set_target_properties(animus_email_poll_fallback_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+      )
+      add_test(NAME EmailPollFallbackTests COMMAND animus_email_poll_fallback_tests)
+
       # #337: audio-in pipeline offline gates (pure helpers, segmentation
       # state machine, junk filters — deterministic VAD/STT stubs).
       add_executable(animus_audio_in_pipeline_tests

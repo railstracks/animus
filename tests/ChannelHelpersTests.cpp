@@ -1,6 +1,8 @@
 #include "animus_kernel/ChannelHelpers.h"
 
 #include <iostream>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -238,6 +240,482 @@ void TestUnterminatedFenceFinalChunk() {
 }
 
 // ============================================================================
+// Email poll cursor helpers (2026-12-04 replay guard): the pure logic under
+// the EmailAdapter's persisted position — stamp parsing, the message key and
+// its total order, the cursor's encoded form, the listing walk and
+// enrollment. All header-inline, so nothing here needs the kernel library.
+// ============================================================================
+
+using channel_detail::CompareEmailKeys;
+using channel_detail::CompareEmailStamps;
+using channel_detail::DecodeEmailCursor;
+using channel_detail::EmailCursorAllows;
+using channel_detail::EmailCursor;
+using channel_detail::EmailEnrollResult;
+using channel_detail::EmailKeyFromMessage;
+using channel_detail::EmailListingPage;
+using channel_detail::EmailMessageKey;
+using channel_detail::EmailWalkResult;
+using channel_detail::EmailWalkStop;
+using channel_detail::EncodeEmailCursor;
+using channel_detail::FindNewestEmail;
+using channel_detail::GetString;
+using channel_detail::IsOwnEmail;
+using channel_detail::kEmailPollMaxPages;
+using channel_detail::ParseIso8601Utc;
+using channel_detail::ParseJson;
+using channel_detail::WalkEmailListing;
+
+// A listing entry; ids and stamps are the server's, verbatim.
+Json::Value MailEntry(const std::string& id, const std::string& stamp,
+                      const std::string& from = "t@revicoat.com",
+                      const std::string& label = "received") {
+    Json::Value m(Json::objectValue);
+    m["message_id"] = id;
+    m["thread_id"] = "thr-" + id;
+    m["from"] = from;
+    m["subject"] = "s " + id;
+    m["created_at"] = stamp;
+    Json::Value labels(Json::arrayValue);
+    if (!label.empty()) labels.append(label);
+    m["labels"] = labels;
+    m["preview"] = "preview " + id;
+    return m;
+}
+
+EmailMessageKey MailKey(const Json::Value& entry) {
+    EmailMessageKey k;
+    Assert(EmailKeyFromMessage(entry, k), "fixture: every entry is positionable");
+    return k;
+}
+
+// A cursor sitting on `entry`.
+EmailCursor MailCursorAt(const Json::Value& entry) {
+    EmailCursor c;
+    c.enrolled = true;
+    c.key = MailKey(entry);
+    return c;
+}
+
+EmailListingPage MailPage(std::initializer_list<Json::Value> entries,
+                          const std::string& nextToken = "") {
+    EmailListingPage p;
+    p.ok = true;
+    p.messages.assign(entries);
+    p.nextPageToken = nextToken;
+    return p;
+}
+
+// A listing that answers the same page to every request.
+auto MailOnePage(const EmailListingPage& page) {
+    return [page](const std::string&) { return page; };
+}
+
+// A listing keyed by page token ("" = the first page). A token it was never
+// given is an unreadable page, so an unexpected request cannot pass silently.
+auto MailByToken(std::map<std::string, EmailListingPage> pages) {
+    return [pages = std::move(pages)](const std::string& token) {
+        const auto it = pages.find(token);
+        return it == pages.end() ? EmailListingPage{} : it->second;
+    };
+}
+
+std::vector<std::string> MailIds(const EmailWalkResult& r) {
+    std::vector<std::string> v;
+    for (const auto& m : r.candidates) v.push_back(GetString(m, "message_id"));
+    return v;
+}
+
+// What the exact predicate would release from a walk's candidates.
+std::vector<std::string> MailReleased(const EmailCursor& cursor, const EmailWalkResult& r) {
+    std::vector<std::string> v;
+    for (const auto& m : r.candidates) {
+        EmailMessageKey k;
+        if (EmailKeyFromMessage(m, k) && EmailCursorAllows(cursor, k)) v.push_back(k.messageId);
+    }
+    return v;
+}
+
+// ============================================================================
+// Stamp parsing
+// ============================================================================
+void TestParseIso8601Utc() {
+    std::cerr << "  TestParseIso8601Utc...";
+    long long secs = -1, nanos = -1;
+    auto parsesTo = [&](const std::string& s, long long wantSecs, long long wantNanos) {
+        return ParseIso8601Utc(s, secs, nanos) && secs == wantSecs && nanos == wantNanos;
+    };
+    Assert(parsesTo("2026-12-04T16:09:20.630Z", 1796400560LL, 630000000LL),
+           "(a) a listing stamp parses to epoch seconds + nanoseconds");
+    Assert(parsesTo("1970-01-01T00:00:00Z", 0, 0), "(b) the epoch");
+    Assert(parsesTo("2000-02-29T12:00:00Z", 951825600LL, 0), "(c) a leap day");
+    Assert(parsesTo("2100-03-01T00:00:00Z", 4107542400LL, 0), "(d) 2100 is not a leap year");
+    Assert(parsesTo("1969-12-31T23:59:59Z", -1, 0), "(e) before the epoch");
+    Assert(parsesTo("2026-12-31T23:59:60Z", 1798761600LL, 0), "(f) a leap second is an instant");
+    Assert(parsesTo("2026-12-04T16:09:20.63Z", 1796400560LL, 630000000LL) &&
+               parsesTo("2026-12-04T16:09:20.630000Z", 1796400560LL, 630000000LL),
+           "(g) the fraction's width does not matter");
+    Assert(parsesTo("2026-12-04T16:09:20.6300000001Z", 1796400560LL, 630000000LL),
+           "(h) digits beyond nanoseconds are dropped");
+    Assert(parsesTo("2026-12-04T16:09:20.000000001Z", 1796400560LL, 1),
+           "(i) nanosecond resolution");
+    Assert(parsesTo("2026-12-04T17:09:20.630+01:00", 1796400560LL, 630000000LL), "(j) +HH:MM");
+    Assert(parsesTo("2026-12-04T17:09:20.630+0100", 1796400560LL, 630000000LL), "(k) +HHMM");
+    Assert(parsesTo("2026-12-04T11:09:20-05:00", 1796400560LL, 0), "(l) -HH:MM");
+    Assert(parsesTo("2026-12-04T17:09:20+01", 1796400560LL, 0), "(m) +HH");
+    const char* bad[] = {
+        "", "2026-12-04", "2026-12-04 16:09:20Z", "2026-12-04T16:09:20",
+        "2026-12-04T16:09:20.Z", "2026-12-04T16:09:20.630Zx", "2026-12-04T16:09:20ZZ",
+        "2026-13-04T16:09:20Z", "2026-00-04T16:09:20Z", "2026-12-00T16:09:20Z",
+        "2026-12-32T16:09:20Z", "2026-12-04T24:00:00Z", "2026-12-04T16:60:00Z",
+        "2026-12-04T16:09:61Z", "2026-12-04T16:09:20+15:00", "2026-12-04T16:09:20+01:60",
+        "2026-12-04T16:09:20+0", "2026-12-04T16:09:20+01:0", "2026-12-04T16:09:20-",
+        "x026-12-04T16:09:20Z", "2026-12-04T16:09:20.630", "2026-12-04t16:09:20Z",
+    };
+    int rejected = 0;
+    for (const char* s : bad) {
+        secs = 5;
+        nanos = 7;
+        if (!ParseIso8601Utc(s, secs, nanos) && secs == 0 && nanos == 0) ++rejected;
+        else std::cerr << " [accepted: '" << s << "'] ";
+    }
+    Assert(rejected == static_cast<int>(sizeof(bad) / sizeof(bad[0])),
+           "(n) every malformed stamp is rejected and zeroes both outputs");
+    std::cerr << " done\n";
+}
+
+// ============================================================================
+// The message key and its order
+// ============================================================================
+void TestEmailKeyFromMessage() {
+    std::cerr << "  TestEmailKeyFromMessage...";
+    EmailMessageKey k;
+    const Json::Value ok = MailEntry("<m1@email.amazonses.com>", "2026-12-04T16:09:20.630Z");
+    Assert(EmailKeyFromMessage(ok, k) && k.secs == 1796400560LL && k.nanos == 630000000LL,
+           "(a) a listing entry is positioned by its stamp");
+    Assert(k.createdAt == "2026-12-04T16:09:20.630Z" &&
+               k.messageId == "<m1@email.amazonses.com>",
+           "(b) stamp and id are kept verbatim");
+    Json::Value noId = ok;
+    noId.removeMember("message_id");
+    Assert(!EmailKeyFromMessage(noId, k), "(c) no message_id: not positionable");
+    Json::Value noStamp = ok;
+    noStamp.removeMember("created_at");
+    Assert(!EmailKeyFromMessage(noStamp, k), "(d) no created_at: not positionable");
+    Json::Value badStamp = ok;
+    badStamp["created_at"] = "yesterday";
+    Assert(!EmailKeyFromMessage(badStamp, k), "(e) an unparseable created_at: not positionable");
+    Json::Value typedStamp = ok;
+    typedStamp["created_at"] = 20261204;
+    Assert(!EmailKeyFromMessage(typedStamp, k), "(f) a non-string created_at: not positionable");
+    Assert(!EmailKeyFromMessage(Json::Value(Json::arrayValue), k), "(g) an array: not positionable");
+    Assert(!EmailKeyFromMessage(Json::Value(), k), "(h) a null value: not positionable");
+    std::cerr << " done\n";
+}
+
+void TestCompareEmailKeys() {
+    std::cerr << "  TestCompareEmailKeys...";
+    const EmailMessageKey a{1000, 500000000, "t", "m-a"};
+    const EmailMessageKey b{1000, 500000000, "t", "m-b"};
+    Assert(CompareEmailKeys(a, b) < 0 && CompareEmailKeys(b, a) > 0,
+           "(a) equal stamp: ordered by the id's bytes");
+    Assert(CompareEmailKeys(a, a) == 0 && CompareEmailStamps(a, b) == 0,
+           "(b) equal stamp and id compare equal");
+    Assert(CompareEmailKeys(b, EmailMessageKey{1000, 500000001, "t", "a"}) < 0,
+           "(c) a later nanosecond comes first, whatever the ids");
+    Assert(CompareEmailKeys(b, EmailMessageKey{1001, 0, "t", "a"}) < 0,
+           "(d) a later second comes first, whatever the ids");
+    const EmailMessageKey p = MailKey(MailEntry("m-2", "2026-12-04T16:09:20.63Z"));
+    const EmailMessageKey q = MailKey(MailEntry("m-1", "2026-12-04T16:09:20.630Z"));
+    Assert(CompareEmailStamps(p, q) == 0 && CompareEmailKeys(q, p) < 0,
+           "(e) one instant written with two fraction widths is one stamp");
+    std::cerr << " done\n";
+}
+
+// ============================================================================
+// The cursor's exact predicate
+// ============================================================================
+void TestEmailCursorAllows() {
+    std::cerr << "  TestEmailCursorAllows...";
+    const std::string T = "2026-12-04T16:09:20.630Z";
+    const EmailCursor at = MailCursorAt(MailEntry("m3", T));
+    Assert(!EmailCursorAllows(EmailCursor{}, MailKey(MailEntry("zz", "2030-01-01T00:00:00Z"))),
+           "(a) an absent cursor allows nothing, however new the message");
+    Assert(!EmailCursorAllows(at, MailKey(MailEntry("zz", "2026-12-04T16:09:19.630Z"))),
+           "(b) an older stamp is refused, whatever the id");
+    Assert(!EmailCursorAllows(at, MailKey(MailEntry("m2", T))),
+           "(c) same stamp, smaller id: refused");
+    Assert(!EmailCursorAllows(at, MailKey(MailEntry("m3", T))),
+           "(d) the cursor's own message: refused");
+    Assert(EmailCursorAllows(at, MailKey(MailEntry("m4", T))),
+           "(e) same stamp, larger id: allowed");
+    Assert(EmailCursorAllows(at, MailKey(MailEntry("a", "2026-12-04T16:09:20.631Z"))),
+           "(f) one millisecond newer: allowed");
+    EmailCursor empty;
+    empty.enrolled = true;
+    Assert(EmailCursorAllows(empty, MailKey(MailEntry("first", "1970-01-01T00:00:01Z"))),
+           "(g) enrolled on an empty inbox: everything is newer");
+    std::cerr << " done\n";
+}
+
+void TestEncodeDecodeEmailCursor() {
+    std::cerr << "  TestEncodeDecodeEmailCursor...";
+    const EmailCursor at =
+        MailCursorAt(MailEntry("<m7@email.amazonses.com>", "2026-12-04T16:09:20.630Z"));
+    const Json::Value shape = ParseJson(EncodeEmailCursor(at));
+    Assert(shape.isObject() && shape.getMemberNames().size() == 2 &&
+               shape["created_at"].isString() && shape["message_id"].isString() &&
+               shape["created_at"].asString() == "2026-12-04T16:09:20.630Z" &&
+               shape["message_id"].asString() == "<m7@email.amazonses.com>",
+           "(a) the persisted form is exactly the stamp and the id, verbatim");
+    EmailCursor decoded;
+    Assert(DecodeEmailCursor(EncodeEmailCursor(at), decoded) && decoded.enrolled &&
+               CompareEmailKeys(decoded.key, at.key) == 0 &&
+               decoded.key.createdAt == at.key.createdAt &&
+               decoded.key.messageId == at.key.messageId,
+           "(b) round trip");
+    EmailCursor empty;
+    empty.enrolled = true;
+    Assert(DecodeEmailCursor(EncodeEmailCursor(empty), decoded) && decoded.enrolled &&
+               decoded.key.messageId.empty(),
+           "(c) enrolled on an empty inbox round-trips as exactly that");
+    const char* bad[] = {
+        "", "not json", "null", "[]", "17", "\"enrolled\"", "{}",
+        "{\"created_at\":\"2026-12-04T16:09:20Z\"}",
+        "{\"message_id\":\"m\"}",
+        "{\"created_at\":123,\"message_id\":\"m\"}",
+        "{\"created_at\":\"2026-12-04T16:09:20Z\",\"message_id\":null}",
+        "{\"created_at\":\"yesterday\",\"message_id\":\"m\"}",
+        "{\"created_at\":\"\",\"message_id\":\"m\"}",
+        "{\"created_at\":\"2026-12-04T16:09:20Z\",\"message_id\":\"\"}",
+    };
+    int rejected = 0;
+    for (const char* s : bad) {
+        decoded.enrolled = true;
+        if (!DecodeEmailCursor(s, decoded) && !decoded.enrolled) ++rejected;
+        else std::cerr << " [accepted: " << s << "] ";
+    }
+    Assert(rejected == static_cast<int>(sizeof(bad) / sizeof(bad[0])),
+           "(d) every corrupt or foreign row is rejected and leaves the cursor absent");
+    Assert(!DecodeEmailCursor("{\"created_at\":\"\",\"message_id\":\"m\"}", decoded),
+           "(e) a half-empty row must not read as enrolled on an empty inbox");
+    std::cerr << " done\n";
+}
+
+// ============================================================================
+// Own sent mail
+// ============================================================================
+void TestIsOwnEmail() {
+    std::cerr << "  TestIsOwnEmail...";
+    const std::string T = "2026-12-04T16:09:20.630Z";
+    const std::set<std::string> own{"seat-e2e@agentmail.to"};
+    Assert(IsOwnEmail(MailEntry("m", T, "Buffett <seat-e2e@agentmail.to>", "sent"), own),
+           "(a) the sent label");
+    Assert(IsOwnEmail(MailEntry("m", T, "anyone@else.org", "sent"), std::set<std::string>{}),
+           "(b) the sent label is enough on its own");
+    Json::Value bare = MailEntry("m", T, "x@y.z", "");
+    bare["labels"] = "SENT";
+    Assert(IsOwnEmail(bare, own), "(c) a bare label string, any case");
+    Json::Value counted = MailEntry("m", T, "x@y.z", "");
+    counted["labels"] = Json::Value(Json::objectValue);
+    counted["labels"]["sent"] = 1;
+    Assert(IsOwnEmail(counted, own), "(d) the object-with-counts label form");
+    Assert(IsOwnEmail(MailEntry("m", T, "Buffett <SEAT-E2E@AgentMail.To>", "unread"), own),
+           "(e) the sender is an own address: display name and case do not matter");
+    Assert(IsOwnEmail(MailEntry("m", T, "seat-e2e@agentmail.to", ""), own),
+           "(f) the sender is an own address, bare, with no label");
+    Assert(!IsOwnEmail(MailEntry("m", T, "Thomas <t@revicoat.com>", "received"), own),
+           "(g) another sender, an inbound label: not own");
+    Assert(!IsOwnEmail(MailEntry("m", T, "", "received"), own), "(h) an empty sender: not own");
+    Assert(!IsOwnEmail(MailEntry("m", T, "x@y.z", "inbox"), own),
+           "(i) an inbox label is not the sent label");
+    Assert(!IsOwnEmail(Json::Value(Json::arrayValue), own), "(j) a non-object: not own");
+    std::cerr << " done\n";
+}
+
+// ============================================================================
+// The listing walk
+// ============================================================================
+void TestWalkEmailListing() {
+    std::cerr << "  TestWalkEmailListing...";
+    const std::string Tm = "2026-12-04T16:09:19.630Z";
+    const std::string T = "2026-12-04T16:09:20.630Z";
+    const std::string T1 = "2026-12-04T16:09:21.630Z";
+    const std::string T4 = "2026-12-04T16:09:24.630Z";
+    const EmailCursor at = MailCursorAt(MailEntry("m5", T));   // the cursor sits on m5
+    EmailWalkResult r;
+
+    // One page that passes the cursor.
+    r = WalkEmailListing(at, MailOnePage(MailPage({MailEntry("m9", T4), MailEntry("m6", T1),
+                                                   MailEntry("m5", T), MailEntry("m4", Tm),
+                                                   MailEntry("m0", "2026-11-01T00:00:00Z")})));
+    Assert(MailIds(r) == std::vector<std::string>{"m9", "m6", "m5"},
+           "(a) collects the newest slice down to the cursor's stamp, cursor message included");
+    Assert(r.stop == EmailWalkStop::ReachedCursor && r.pages == 1,
+           "(b) stop reason: reached-cursor after one page");
+    Assert(MailReleased(at, r) == std::vector<std::string>{"m9", "m6"},
+           "(c) the exact predicate releases only what is strictly newer than the cursor");
+
+    // A same-millisecond group straddling a page boundary, with an id BELOW
+    // the cursor's listed before ids above it.
+    r = WalkEmailListing(at, MailByToken({{"", MailPage({MailEntry("m9", T), MailEntry("m3", T),
+                                                            MailEntry("m7", T)},
+                                                     "t1")},
+                                           {"t1", MailPage({MailEntry("m8", T), MailEntry("m2", Tm)})}}));
+    Assert(r.pages == 2 && r.stop == EmailWalkStop::ReachedCursor,
+           "(d) a page ending on the cursor's stamp is not the end: the next page is read");
+    Assert(MailIds(r) == std::vector<std::string>{"m9", "m3", "m7", "m8"},
+           "(f) the whole tie group is collected; the walk decides nothing by id");
+    Assert(MailReleased(at, r) == std::vector<std::string>{"m9", "m7", "m8"},
+           "(e) the continuation page's m8 is released; m3, below the cursor by id, is not");
+
+    // An id repeated across pages (server overlap) is collected once.
+    r = WalkEmailListing(at, MailByToken({{"", MailPage({MailEntry("m9", T4), MailEntry("m8", T1)},
+                                                     "t1")},
+                                           {"t1", MailPage({MailEntry("m8", T1), MailEntry("m6", T1),
+                                                             MailEntry("m4", Tm)})}}));
+    Assert(MailIds(r) == std::vector<std::string>{"m9", "m8", "m6"},
+           "(g) an id repeated across pages is collected once");
+
+    // Entries that cannot be positioned.
+    r = WalkEmailListing(at, MailOnePage(MailPage({MailEntry("", T4), MailEntry("m9", T4),
+                                                   MailEntry("bad", "yesterday"),
+                                                   MailEntry("m4", Tm)})));
+    Assert(MailIds(r) == std::vector<std::string>{"m9"} && r.skippedUnpositionable == 2,
+           "(h) entries with no usable stamp or id are skipped and counted, never candidates");
+
+    // Nothing newer than the cursor.
+    r = WalkEmailListing(at, MailOnePage(MailPage({MailEntry("m5", T), MailEntry("m4", Tm)})));
+    Assert(MailIds(r) == std::vector<std::string>{"m5"} && MailReleased(at, r).empty(),
+           "(i) a listing with nothing newer collects only the cursor message, which releases nothing");
+
+    // Endings.
+    r = WalkEmailListing(at, MailOnePage(MailPage({})));
+    Assert(r.candidates.empty() && r.stop == EmailWalkStop::NoFurtherPage && r.pages == 1,
+           "(j) an empty listing ends cleanly");
+    r = WalkEmailListing(at, [](const std::string&) { return EmailListingPage{}; });
+    Assert(r.candidates.empty() && r.stop == EmailWalkStop::FetchFailed && r.pages == 0,
+           "(k) a first page that cannot be read");
+    r = WalkEmailListing(at, MailByToken({{"", MailPage({MailEntry("m9", T4)}, "t1")},
+                                           {"t1", EmailListingPage{}}}));
+    Assert(MailIds(r) == std::vector<std::string>{"m9"} &&
+               r.stop == EmailWalkStop::FetchFailed && r.pages == 1,
+           "(l) a later page that cannot be read: what was seen is kept and the stop says so");
+    r = WalkEmailListing(at, MailByToken({{"", MailPage({MailEntry("m9", T4)}, "t1")},
+                                           {"t1", MailPage({MailEntry("m8", T1)}, "t1")}}));
+    Assert(r.stop == EmailWalkStop::TokenRepeated && r.pages == 2,
+           "(m) a token handed back twice");
+    int fetches = 0;
+    r = WalkEmailListing(
+        at, [&](const std::string&) { ++fetches; return MailPage({}, "t" + std::to_string(fetches)); });
+    Assert(r.stop == EmailWalkStop::PageLimit && r.pages == kEmailPollMaxPages &&
+               fetches == static_cast<int>(kEmailPollMaxPages),
+           "(n) a server that mints tokens forever stops at the page bound");
+    std::cerr << " done\n";
+}
+
+// ============================================================================
+// Enrollment: where an absent cursor is placed
+// ============================================================================
+void TestFindNewestEmail() {
+    std::cerr << "  TestFindNewestEmail...";
+    const std::string Tm = "2026-12-04T16:09:19.630Z";
+    const std::string T = "2026-12-04T16:09:20.630Z";
+    const std::string T1 = "2026-12-04T16:09:21.630Z";
+    const std::string T4 = "2026-12-04T16:09:24.630Z";
+    EmailEnrollResult e;
+
+    // The common inbox: one page, and its first entry is the newest.
+    e = FindNewestEmail(MailOnePage(
+        MailPage({MailEntry("m9", T4), MailEntry("m6", T1), MailEntry("m5", T)})));
+    Assert(e.ok && e.newest.messageId == "m9" && e.stop == EmailWalkStop::PassedNewest &&
+               e.pages == 1 && e.seen == 3,
+           "(a) the newest entry of the first page is the watermark, for one request");
+
+    // A tie group at the top that fills the first page: its largest id is on the next page.
+    e = FindNewestEmail(MailByToken({{"", MailPage({MailEntry("m5", T), MailEntry("m9", T),
+                                                            MailEntry("m1", T)},
+                                                     "t1")},
+                                     {"t1", MailPage({MailEntry("m7", T), MailEntry("mz", T),
+                                                       MailEntry("m0", Tm)})}}));
+    Assert(e.pages == 2 && e.stop == EmailWalkStop::PassedNewest,
+           "(b) a top tie group is read to its end before the position is called known");
+    Assert(e.ok && e.newest.messageId == "mz",
+           "(c) the watermark is the tie group's largest id, not its first-listed entry");
+    EmailCursor enrolled;
+    enrolled.enrolled = true;
+    enrolled.key = e.newest;
+    bool noneNewer = true;
+    for (const char* id : {"m1", "m5", "m7", "m9", "mz"})
+        noneNewer = noneNewer && !EmailCursorAllows(enrolled, MailKey(MailEntry(id, T)));
+    Assert(noneNewer && !EmailCursorAllows(enrolled, MailKey(MailEntry("m0", Tm))),
+           "(d) nothing already in the inbox is newer than the watermark");
+    Assert(EmailCursorAllows(enrolled, MailKey(MailEntry("later", T4))),
+           "(e) mail that arrives afterwards is newer");
+
+    // A listing that is one tie group throughout.
+    e = FindNewestEmail(MailByToken({{"", MailPage({MailEntry("a1", T), MailEntry("c1", T)}, "t1")},
+                                     {"t1", MailPage({MailEntry("b1", T), MailEntry("d1", T)})}}));
+    Assert(e.ok && e.newest.messageId == "d1" && e.stop == EmailWalkStop::NoFurtherPage &&
+               e.pages == 2,
+           "(f) a listing that is one tie group: all of it is read, the largest id wins");
+
+    // An empty inbox.
+    e = FindNewestEmail(MailOnePage(MailPage({})));
+    Assert(e.ok && e.newest.messageId.empty() && e.stop == EmailWalkStop::NoFurtherPage &&
+               e.pages == 1,
+           "(g) an empty inbox enrolls: the position is known, and empty");
+    EmailCursor empty;
+    empty.enrolled = true;
+    Assert(EmailCursorAllows(empty, MailKey(MailEntry("first", T))),
+           "(h) so the first message to arrive is dispatched");
+    e = FindNewestEmail(MailOnePage(
+        MailPage({MailEntry("", T), MailEntry("x", "yesterday")})));
+    Assert(e.ok && e.newest.messageId.empty() && e.skippedUnpositionable == 2 && e.seen == 0,
+           "(i) a listing with nothing positionable enrolls as empty");
+
+    // Abnormal endings: the position is NOT known, whatever was seen, and
+    // the caller enrolls nothing.
+    e = FindNewestEmail([](const std::string&) { return EmailListingPage{}; });
+    Assert(!e.ok && e.stop == EmailWalkStop::FetchFailed && e.pages == 0,
+           "(j) an unreadable first page");
+    e = FindNewestEmail(MailByToken({{"", MailPage({MailEntry("m5", T), MailEntry("m9", T),
+                                                            MailEntry("m1", T)},
+                                                     "t1")},
+                                     {"t1", EmailListingPage{}}}));
+    Assert(!e.ok && e.newest.messageId.empty() && e.stop == EmailWalkStop::FetchFailed &&
+               e.pages == 1,
+           "(k) an unreadable later page: nothing is enrolled, though entries were seen");
+    e = FindNewestEmail(MailByToken({{"", MailPage({MailEntry("m5", T), MailEntry("m9", T)}, "t1")},
+                                     {"t1", MailPage({MailEntry("m7", T)}, "t1")}}));
+    Assert(!e.ok && e.newest.messageId.empty() && e.stop == EmailWalkStop::TokenRepeated &&
+               e.pages == 2,
+           "(l) a token handed back twice: nothing is enrolled");
+    int fetches = 0;
+    e = FindNewestEmail([&](const std::string&) {
+        ++fetches;
+        return MailPage({MailEntry("m5", T)}, "t" + std::to_string(fetches));
+    });
+    Assert(!e.ok && e.newest.messageId.empty() && e.stop == EmailWalkStop::PageLimit &&
+               e.pages == kEmailPollMaxPages,
+           "(m) a tie group that never ends: the page bound stops it and nothing is enrolled");
+
+    // The incident shape at the helper level: enrolled on an inbox, a pass
+    // over that same inbox releases nothing.
+    const auto inbox = MailOnePage(
+        MailPage({MailEntry("m9", T4), MailEntry("m6", T1), MailEntry("m5", T)}));
+    e = FindNewestEmail(inbox);
+    enrolled.key = e.newest;
+    Assert(e.ok && MailReleased(enrolled, WalkEmailListing(enrolled, inbox)).empty(),
+           "(n) a pass over the inbox it was enrolled on releases nothing");
+    const auto after = MailOnePage(MailPage(
+        {MailEntry("m10", "2026-12-04T16:09:25.630Z"), MailEntry("m9", T4), MailEntry("m6", T1)}));
+    Assert(MailReleased(enrolled, WalkEmailListing(enrolled, after)) == std::vector<std::string>{"m10"},
+           "(o) a pass after new mail arrives releases exactly that mail");
+    std::cerr << " done\n";
+}
+
+// ============================================================================
 // Main
 // ============================================================================
 int main() {
@@ -253,6 +731,15 @@ int main() {
     TestAcceptanceFiveKDiscord();
     TestSmallLimitFloor();
     TestUnterminatedFenceFinalChunk();
+
+    TestParseIso8601Utc();
+    TestEmailKeyFromMessage();
+    TestCompareEmailKeys();
+    TestEmailCursorAllows();
+    TestEncodeDecodeEmailCursor();
+    TestIsOwnEmail();
+    TestWalkEmailListing();
+    TestFindNewestEmail();
 
     std::cerr << "\n";
     if (g_failures > 0) {
