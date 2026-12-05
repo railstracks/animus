@@ -1,5 +1,6 @@
 #include "animus_kernel/Log.h"
 #include <unordered_map>
+#include <algorithm>
 #include <vector>
 #include "animus_kernel/ChannelAdapters.h"
 #include "animus_kernel/ChannelContext.h"
@@ -28,6 +29,35 @@ using namespace channel_detail;
 // ============================================================================
 // EmailAdapter — full implementation
 // ============================================================================
+//
+// Poll-fallback replay guard (2026-12-04: one degraded hour replayed the
+// inbox into 73 junk sessions). The inbox LISTING is a full replay surface,
+// so the poll path must never dispatch from it on the strength of an
+// in-memory set. The channel keeps a persisted CURSOR — its newest
+// accounted message, as the exact pair (created_at, message_id) — and both
+// transports move it forward and save it BEFORE every dispatch. Nothing at
+// or below the cursor is ever dispatched by a poll pass again, in this
+// process or after a restart.
+//
+//   first start    -> with no stored cursor, the adapter ENROLLS before any
+//                     transport runs: it reads the listing once and places
+//                     the cursor at the newest message there. So "no
+//                     cursor" means "skip what exists", never "process
+//                     everything", and mail that arrives afterwards is
+//                     newer than the cursor.
+//   catch-up       -> everything strictly newer than the cursor, oldest
+//                     first, with no cap. A pass whose walk is incomplete,
+//                     or whose cursor cannot be saved, stops there and
+//                     says how much had gone out before it.
+//   bodies         -> the listing is a summary (no text, no html — only a
+//                     preview), so the poll path reads each message in full
+//                     BEFORE it records the position: a message is only
+//                     marked accounted once its body is at hand. One that
+//                     cannot be read in full still goes out, as its listing
+//                     summary with a note saying the body is missing.
+//   websocket      -> not gated by the cursor (live events can arrive out
+//                     of stamp order); it advances it, and it honours the
+//                     shared message-id dedup set.
 
 void EmailAdapter::RunLoop() {
     auto* rt = m_runtime.get();
@@ -49,6 +79,19 @@ void EmailAdapter::RunLoop() {
                      "re-enable the channel)");
         rt->ws_connected = false;
         return;
+    }
+
+    // First start with no stored cursor: place it NOW, before the websocket
+    // exists, at the newest message the inbox already holds. Everything that
+    // arrives from here on is newer than the cursor, so the poll path
+    // reaches it whenever the websocket misses it.
+    std::string enrollDetail;
+    const EnrollResult enrolled = EnrollCursor(enrollDetail);
+    if (enrolled != EnrollResult::Enrolled && enrolled != EnrollResult::AlreadyEnrolled) {
+        ALOG_WARNING("email", "[" << rt->channel_name << "] poll cursor could not be placed "
+                  "at start (" << enrollDetail << ") — the first poll pass retries; that "
+                  "pass skips whatever is in the inbox when it succeeds, so mail the "
+                  "websocket misses before then is lost to the poll path");
     }
 
     ConnectionSupervisor::Config cfg;
@@ -100,20 +143,75 @@ void EmailAdapter::RunLoop() {
         if (eventType == "message.received" || eventType == "message.received.spam" ||
             eventType == "message.received.blocked" || eventType == "message.received.unauthenticated") {
             std::string eventId = GetString(root, "event_id");
-            if (!eventId.empty() && !rt->RememberEventStr(eventId)) return;
-
             Json::Value msgObj = root["message"];
-            // Cross-transport dedup (#60): the poll fallback keys on
-            // message_id. Remember it in the shared set so a message the
-            // WS processed is never re-processed by a poll pass (the
-            // poller re-reads the inbox list every pass), and vice versa.
             std::string wsMsgId = GetString(msgObj, "message_id");
-            if (!wsMsgId.empty()) rt->RememberEventStr(wsMsgId);
 
-            if (eventType == "message.received") {
-                rt->last_ws_event = std::chrono::steady_clock::now();
-                ProcessMessage(msgObj);
+            // The spam / blocked / unauthenticated variants are seen and
+            // withheld, as before: the event id is remembered; the message
+            // is neither dispatched nor positioned.
+            if (eventType != "message.received") {
+                std::lock_guard<std::mutex> lock(m_cursorMutex);
+                if (!eventId.empty()) rt->RememberEventStr(eventId);
+                return;
             }
+
+            // Cross-transport dedup (#60), with the result now honoured for
+            // the message id too: a message id already in this set was
+            // dispatched — by this websocket, or by a poll pass while this
+            // websocket was down — and is not dispatched again when the
+            // server replays its event on reconnect (a replay can carry a
+            // fresh event id, so the event id alone cannot catch it).
+            //
+            // Then move the cursor past this message BEFORE dispatching it,
+            // so a poll pass that takes over — in this process or after a
+            // restart — starts strictly after it. The websocket itself is
+            // NOT gated by the cursor: it only ever sees live events, and
+            // those can arrive out of stamp order.
+            EmailMessageKey key;
+            bool allowed = true;
+            bool persisted = true;
+            bool positioned = true;
+            {
+                std::lock_guard<std::mutex> lock(m_cursorMutex);
+                if (!eventId.empty() && !rt->RememberEventStr(eventId)) {
+                    allowed = false;
+                } else if (!wsMsgId.empty() && !rt->RememberEventStr(wsMsgId)) {
+                    allowed = false;
+                } else if (m_cursor.enrolled) {
+                    positioned = EmailKeyFromMessage(msgObj, key);
+                    if (positioned) {
+                        persisted = PlaceCursorLocked(key, false) != CursorSave::Failed;
+                    }
+                }
+            }
+            if (!allowed) {
+                ALOG_DEBUG("email", "[" << rt->channel_name << "] WS message " << wsMsgId
+                          << " was already dispatched — not dispatched again");
+                return;
+            }
+            if (!positioned) {
+                // Dispatched on the dedup set alone. Nothing can mark this
+                // message accounted, so a poll pass after a restart may
+                // dispatch it once more. Loud on purpose.
+                ALOG_WARNING("email", "[" << rt->channel_name << "] WS message " << wsMsgId
+                          << " carries no usable created_at/message_id — dispatching it, "
+                             "but its position is NOT recorded: after a restart the poll "
+                             "path may dispatch it once more");
+            }
+            if (!persisted) {
+                // A live event is not redelivered, so the message goes out
+                // on the strength of the in-process dedup set alone. The
+                // saved cursor stays where it was (the move was rolled
+                // back), so after a restart this message is newer than it.
+                // Loud on purpose: while this repeats, the cursor is not
+                // durable.
+                ALOG_WARNING("email", "[" << rt->channel_name << "] poll cursor could not be "
+                          "saved (config store rejected the write) — dispatching websocket "
+                          << "message " << wsMsgId << " regardless; its position is NOT "
+                             "recorded, so after a restart it may be dispatched once more");
+            }
+            rt->last_ws_event = std::chrono::steady_clock::now();
+            ProcessMessage(msgObj);
         }
     };
 
@@ -204,6 +302,187 @@ bool EmailAdapter::IsConnected() const {
     return PollerAdapterBase::IsConnected();
 }
 
+void EmailAdapter::OnInit(const ChannelState& state) {
+    // Scope "" and the channel.<name>. prefix on purpose: that is where
+    // every channel row lives (ChannelManager keeps type, enabled and
+    // config there) and the scope ChannelManager::DeleteChannel sweeps — so
+    // a deleted-and-recreated channel starts without a cursor and re-enrolls
+    // instead of inheriting a stale position.
+    m_cursorKey = "channel." + state.name + ".polling.cursor";
+    m_cursor = EmailCursor{};
+    if (!m_ctx.configStore) return;   // no store: the cursor lives in memory only
+    // The row, not the cache: a save the store refused stays cached as a
+    // position that never reached disk, and restoring that would skip mail
+    // the refusal held back.
+    const std::string stored = m_ctx.configStore->ReadPersisted("", m_cursorKey);
+    if (stored.empty()) return;       // first start: RunLoop enrolls
+    EmailCursor decoded;
+    if (DecodeEmailCursor(stored, decoded)) {
+        m_cursor = decoded;
+        ALOG_INFO("email", "[" << state.name << "] poll cursor restored at "
+                  << (decoded.key.messageId.empty()
+                          ? std::string("an empty inbox")
+                          : decoded.key.createdAt + " (" + decoded.key.messageId + ")"));
+        return;
+    }
+    // Never read a position out of a row that does not decode. Left absent,
+    // the cursor re-enrolls at the newest message — the direction that can
+    // only skip, never replay.
+    ALOG_WARNING("email", "[" << state.name << "] stored poll cursor is unreadable — "
+              "re-enrolling at the newest message; nothing already in the inbox "
+              "will be dispatched");
+}
+
+/// Move the cursor to `key` and save it. REQUIRES m_cursorMutex held.
+///
+/// `enroll` places an absent cursor (the key is adopted as-is). Otherwise
+/// the cursor only ever moves forward: a key at or below it is NotNewer and
+/// nothing changes. A save the store does not confirm is rolled back in
+/// memory too, so the caller stays on the last position that is on disk.
+EmailAdapter::CursorSave EmailAdapter::PlaceCursorLocked(const EmailMessageKey& key,
+                                                         bool enroll) {
+    if (!enroll && !EmailCursorAllows(m_cursor, key)) return CursorSave::NotNewer;
+    const EmailCursor before = m_cursor;
+    m_cursor.enrolled = true;
+    m_cursor.key = key;
+    // Without a store (or before OnInit named the row) the position is
+    // in-memory only: not a failure, and not durable either.
+    if (!m_ctx.configStore || m_cursorKey.empty()) return CursorSave::NoStore;
+    const std::string encoded = EncodeEmailCursor(m_cursor);
+    m_ctx.configStore->Set("", m_cursorKey, encoded);
+    if (m_ctx.configStore->ReadPersisted("", m_cursorKey) == encoded) return CursorSave::Saved;
+    m_cursor = before;
+    return CursorSave::Failed;
+}
+
+/// The inbox's own address (bare), for the poll path's self-send guard.
+/// Empty when it could not be read.
+///
+/// `GET /v0/inboxes/{id}` answers a FLAT object — organization_id, pod_id,
+/// inbox_id, email, display_name, status_until, updated_at, created_at — so
+/// the address is the top-level `email` (read live 2026-12-05).
+std::string EmailAdapter::OwnInboxAddress() {
+    auto* rt = m_runtime.get();
+    HttpClient::Request req;
+    req.timeout_seconds = 10;
+    req.url = GetString(rt->config, "api_url", "https://api.agentmail.to") +
+              "/v0/inboxes/" + GetString(rt->config, "inbox_id");
+    req.headers["Authorization"] = "Bearer " + GetString(rt->config, "api_key");
+    const auto resp = m_ctx.httpClient.Execute(req);
+    if (resp.status_code != 200) return "";
+    const Json::Value inbox = ParseJson(resp.body);
+    return BareAddress(GetString(inbox, "email"));
+}
+
+/// The message behind a listing entry, read in full. The listing is a
+/// summary: its entries carry no body (no text, no html, no extracted_text —
+/// only a short preview), so the poll path reads a message before it
+/// dispatches it. `error` receives the reason it could not be read (empty
+/// otherwise); `out` is left untouched on failure.
+bool EmailAdapter::FetchFullMessage(const std::string& messageId, Json::Value& out,
+                                    std::string& error) {
+    auto* rt = m_runtime.get();
+    error.clear();
+    HttpClient::Request req;
+    req.timeout_seconds = 10;
+    // The id is bracketed on the wire ("<...@email.amazonses.com>"); raw
+    // angle brackets in the path are refused with an empty 400 (live,
+    // 2026-12-05), so the id is percent-encoded.
+    req.url = GetString(rt->config, "api_url", "https://api.agentmail.to") +
+              "/v0/inboxes/" + GetString(rt->config, "inbox_id") +
+              "/messages/" + UrlEncode(messageId);
+    req.headers["Authorization"] = "Bearer " + GetString(rt->config, "api_key");
+    const auto resp = m_ctx.httpClient.Execute(req);
+    if (resp.status_code != 200) {
+        error = "HTTP " + std::to_string(resp.status_code) +
+                (resp.error.empty() ? std::string() : " (" + resp.error + ")");
+        return false;
+    }
+    const Json::Value full = ParseJson(resp.body);
+    if (!full.isObject()) {
+        error = "the message is not a JSON object";
+        return false;
+    }
+    out = full;
+    return true;
+}
+
+/// The listing reader shared by enrollment and every poll pass. `error`
+/// receives the reason a page could not be read (empty otherwise).
+///
+/// Only `limit` and `page_token` are sent — the pair the live paging probe
+/// verified (stable position cursors, strictly older pages, no overlap). No
+/// include_* flag either: the listing then holds what a clean
+/// `message.received` delivers, while spam, blocked and unauthenticated
+/// mail stay out.
+std::function<EmailListingPage(const std::string& token)>
+EmailAdapter::MakeListingFetcher(std::string& error) {
+    auto* rt = m_runtime.get();
+    const std::string apiKey = GetString(rt->config, "api_key");
+    const std::string apiBase = GetString(rt->config, "api_url", "https://api.agentmail.to");
+    const std::string listUrl = apiBase + "/v0/inboxes/" + GetString(rt->config, "inbox_id") +
+                                "/messages?limit=" + std::to_string(kEmailPollPageSize);
+    error.clear();
+    return [this, apiKey, listUrl, &error](const std::string& token) -> EmailListingPage {
+        EmailListingPage page;
+        HttpClient::Request req;
+        req.timeout_seconds = 10;
+        req.url = token.empty() ? listUrl : listUrl + "&page_token=" + UrlEncode(token);
+        req.headers["Authorization"] = "Bearer " + apiKey;
+
+        const auto resp = m_ctx.httpClient.Execute(req);
+        if (resp.status_code != 200) {
+            error = "HTTP " + std::to_string(resp.status_code) +
+                    (resp.error.empty() ? std::string() : " (" + resp.error + ")");
+            return page;
+        }
+        const Json::Value json = ParseJson(resp.body);
+        if (!json.isObject() || !json["messages"].isArray()) {
+            error = "the listing is not a JSON object with a messages array";
+            return page;
+        }
+        page.ok = true;
+        for (const auto& msg : json["messages"]) page.messages.push_back(msg);
+        page.nextPageToken = GetString(json, "next_page_token");
+        return page;
+    };
+}
+
+/// Enrollment: place an ABSENT cursor at the newest message the inbox
+/// already holds. That is what makes "no cursor" mean "skip what exists".
+/// Runs once at adapter start, before any transport exists, and again from
+/// a poll pass if that attempt failed. `detail` receives the reason for a
+/// failure (empty otherwise).
+EmailAdapter::EnrollResult EmailAdapter::EnrollCursor(std::string& detail) {
+    detail.clear();
+    {
+        std::lock_guard<std::mutex> lock(m_cursorMutex);
+        if (m_cursor.enrolled) return EnrollResult::AlreadyEnrolled;
+    }
+    std::string fetchError;
+    const auto fetchPage = MakeListingFetcher(fetchError);
+    const EmailEnrollResult enroll = FindNewestEmail(fetchPage);
+    if (!enroll.ok) {
+        detail = std::string("the listing could not be read to its end (") +
+                 EmailWalkStopName(enroll.stop) +
+                 (fetchError.empty() ? std::string() : ": " + fetchError) + ")";
+        return EnrollResult::ListingUnreadable;
+    }
+    std::lock_guard<std::mutex> lock(m_cursorMutex);
+    if (m_cursor.enrolled) return EnrollResult::AlreadyEnrolled;  // moved meanwhile
+    if (PlaceCursorLocked(enroll.newest, true) == CursorSave::Failed) {
+        detail = "the config store did not accept the cursor row";
+        return EnrollResult::NotSaved;
+    }
+    ALOG_INFO("email", "[" << m_runtime->channel_name << "] poll cursor enrolled at "
+              << (enroll.newest.messageId.empty()
+                      ? std::string("an empty inbox")
+                      : enroll.newest.createdAt + " (" + enroll.newest.messageId + ")")
+              << " — " << enroll.seen << " message(s) already in the inbox are skipped; "
+                 "the poll path dispatches only mail newer than this position");
+    return EnrollResult::Enrolled;
+}
+
 void EmailAdapter::PollLoop() {
     auto* rt = m_runtime.get();
     ALOG_INFO("email", "Poll loop started for " << rt->channel_name);
@@ -221,58 +500,189 @@ void EmailAdapter::PollLoop() {
 /// One HTTP poll pass (explicit transport=poll and the #60 degraded-mode
 /// bridge share this). Paces itself via rt->next_attempt: 25s after a
 /// clean pass, 30s after a failed one.
+///
+/// Dispatches exactly what is strictly newer than the cursor, oldest first,
+/// with no cap — and only after moving the saved cursor past each message,
+/// before that message goes out. A pass that cannot keep that contract
+/// stops, and its log line says how much had gone out before it did.
 bool EmailAdapter::PollOnce() {
     auto* rt = m_runtime.get();
-    auto now = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
 
-    std::string apiKey = GetString(rt->config, "api_key");
-    std::string inboxId = GetString(rt->config, "inbox_id");
-    std::string apiBase = GetString(rt->config, "api_url", "https://api.agentmail.to");
+    std::string lastFetchError;
+    const auto fetchPage = MakeListingFetcher(lastFetchError);
 
-    HttpClient::Request req;
-    req.method = "GET";
-    req.url = apiBase + "/v0/inboxes/" + inboxId + "/messages";
-    req.headers["Authorization"] = "Bearer " + apiKey;
-
-    auto resp = m_ctx.httpClient.Execute(req);
-    if (resp.status_code != 200) {
+    const auto cleanPass = [&]() {
+        rt->consecutive_errors = 0;
+        rt->next_attempt = now + std::chrono::seconds(25);
+        return true;
+    };
+    const auto abortPass = [&](const std::string& why) {
         rt->consecutive_errors++;
-        rt->next_attempt = now + std::chrono::seconds(30);
+        rt->next_attempt = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        ALOG_ERROR("email", "[" << rt->channel_name << "] poll pass aborted: " << why
+                  << " (next attempt in 30s)");
         return false;
+    };
+
+    // --- Absent cursor (the start-time enrollment failed): enroll now. ---
+    // Nothing is dispatched on this pass: everything in the inbox is, by
+    // definition, at or below the position just placed.
+    std::string detail;
+    const EnrollResult enrolled = EnrollCursor(detail);
+    if (enrolled == EnrollResult::Enrolled) return cleanPass();
+    if (enrolled != EnrollResult::AlreadyEnrolled) {
+        return abortPass("the cursor could not be enrolled — " + detail +
+                         "; nothing was dispatched");
     }
 
-    auto json = ParseJson(resp.body);
-    auto& messages = json["messages"];
-    if (messages.isArray()) {
-        for (const auto& msg : messages) {
-            std::string messageId = GetString(msg, "message_id");
-            if (!rt->RememberEventStr(messageId)) continue;
+    // --- Catch-up: everything strictly newer than the cursor. -------------
+    EmailCursor cursor;
+    {
+        std::lock_guard<std::mutex> lock(m_cursorMutex);
+        cursor = m_cursor;
+    }
+    const EmailWalkResult walk = WalkEmailListing(cursor, fetchPage);
 
-            // Self-send guard: the messages list includes mail we sent
-            // (from == own inbox address). The WS path never sees these
-            // (label=sent fires no message.received); the poll path would
-            // loop on them. Address resolved lazily, once.
-            if (m_pollOwnAddress.empty()) {
-                HttpClient::Request ar;
-                ar.method = "GET";
-                ar.url = apiBase + "/v0/inboxes/" + inboxId;
-                ar.headers["Authorization"] = "Bearer " + apiKey;
-                auto aresp = m_ctx.httpClient.Execute(ar);
-                if (aresp.status_code == 200) {
-                    auto aj = ParseJson(aresp.body);
-                    m_pollOwnAddress = GetString(aj["inbox"], "address");
-                }
+    // An incomplete walk dispatches NOTHING. Candidates arrive newest-first,
+    // so an interrupted walk has collected the NEWEST slice of the backlog;
+    // dispatching it would move the cursor past messages the walk never
+    // reached, and those would be skipped for good.
+    if (walk.stop == EmailWalkStop::FetchFailed) {
+        return abortPass("listing fetch failed after " + std::to_string(walk.pages) +
+                         " page(s)" +
+                         (lastFetchError.empty() ? std::string() : ": " + lastFetchError) +
+                         " — nothing was dispatched");
+    }
+    if (walk.stop == EmailWalkStop::TokenRepeated || walk.stop == EmailWalkStop::PageLimit) {
+        return abortPass(std::string("listing walk incomplete (") + EmailWalkStopName(walk.stop) +
+                         ") with " + std::to_string(walk.candidates.size()) +
+                         " newer message(s) seen — nothing was dispatched");
+    }
+    if (walk.candidates.empty()) {
+        ALOG_DEBUG("email", "[" << rt->channel_name << "] poll pass: nothing newer than "
+                  << "the cursor");
+        return cleanPass();
+    }
+
+    // Self-send guard. The listing includes what this inbox sent itself; the
+    // websocket never sees that (label=sent fires no message.received). The
+    // `sent` label is the first signal and the sender address the second —
+    // and an address that cannot be read makes own mail UNRECOGNISABLE, so
+    // the pass stops here rather than guess.
+    if (m_pollOwnAddress.empty()) m_pollOwnAddress = OwnInboxAddress();
+    if (m_pollOwnAddress.empty()) {
+        return abortPass("the inbox's own address could not be read, so own sent mail "
+                         "cannot be recognised — nothing was dispatched");
+    }
+    const std::set<std::string> ownAddresses{m_pollOwnAddress};
+
+    // Oldest first — by the cursor's total order, NOT by reversed listing
+    // order: inside one millisecond the listing may order ids either way, and
+    // dispatching a larger id first would strand its smaller neighbours
+    // below the cursor forever.
+    std::vector<EmailMessageKey> keys;
+    std::vector<size_t> order;
+    keys.reserve(walk.candidates.size());
+    order.reserve(walk.candidates.size());
+    for (size_t i = 0; i < walk.candidates.size(); ++i) {
+        // The walk collects only entries this accepts.
+        EmailMessageKey key;
+        (void)EmailKeyFromMessage(walk.candidates[i], key);
+        keys.push_back(key);
+        order.push_back(i);
+    }
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return CompareEmailKeys(keys[a], keys[b]) < 0;
+    });
+
+    size_t dispatched = 0, skippedOwn = 0, skippedAccounted = 0, summaries = 0;
+    for (const size_t i : order) {
+        const Json::Value& msg = walk.candidates[i];
+
+        // Own sent mail is accounted for, never dispatched: the cursor moves
+        // past it, so that no later pass walks it again.
+        if (IsOwnEmail(msg, ownAddresses)) {
+            std::lock_guard<std::mutex> lock(m_cursorMutex);
+            if (EmailCursorAllows(m_cursor, keys[i]) &&
+                PlaceCursorLocked(keys[i], false) == CursorSave::Failed) {
+                return abortPass("the cursor could not be saved at " + keys[i].createdAt +
+                                 " (" + keys[i].messageId + "); " +
+                                 std::to_string(dispatched) +
+                                 " message(s) were dispatched before it, the rest wait");
             }
-            if (!m_pollOwnAddress.empty() && GetString(msg, "from") == m_pollOwnAddress)
-                continue;
-
-            ProcessMessage(msg);
+            ++skippedOwn;
+            continue;
         }
+
+        // The exact predicate, before anything is read: the walk collects by
+        // timestamp, so the cursor's own message — and its smaller-id tie
+        // neighbours — are candidates on every pass. They are accounted for
+        // and never fetched.
+        {
+            std::lock_guard<std::mutex> lock(m_cursorMutex);
+            if (!EmailCursorAllows(m_cursor, keys[i])) {
+                ++skippedAccounted;
+                continue;
+            }
+        }
+
+        // The listing entry is a summary (no body), so the message is read
+        // in full BEFORE its position is recorded: a message is only ever
+        // marked accounted once its body is at hand. One that cannot be read
+        // still goes out — as its summary, with a note — rather than being
+        // lost to the poll path.
+        Json::Value full = msg;
+        std::string fetchError;
+        const bool readInFull = FetchFullMessage(keys[i].messageId, full, fetchError);
+
+        {
+            std::lock_guard<std::mutex> lock(m_cursorMutex);
+            if (!EmailCursorAllows(m_cursor, keys[i])) {
+                // The websocket path moved the cursor past it meanwhile.
+                ++skippedAccounted;
+                continue;
+            }
+            if (PlaceCursorLocked(keys[i], false) == CursorSave::Failed) {
+                return abortPass("the cursor could not be saved at " + keys[i].createdAt +
+                                 " (" + keys[i].messageId + "); " +
+                                 std::to_string(dispatched) +
+                                 " message(s) were dispatched before it, the rest wait");
+            }
+            if (!rt->RememberEventStr(keys[i].messageId)) {
+                // Already in the shared dedup set: the websocket path
+                // dispatched it and could not save that position (its own
+                // log line says so). Accounted for now.
+                ++skippedAccounted;
+                continue;
+            }
+        }
+
+        if (!readInFull) {
+            ++summaries;
+            ALOG_WARNING("email", "[" << rt->channel_name << "] poll: message "
+                      << keys[i].messageId << " could not be read in full (" << fetchError
+                      << ") — dispatching its listing summary, whose body is missing");
+            std::string note =
+                "[Poll fallback: the body of this message could not be fetched. "
+                "Read it with the email tool.]";
+            const std::string preview = GetString(msg, "preview");
+            if (!preview.empty()) note += "\n\nPreview: " + preview;
+            full["text"] = note;
+        }
+        ProcessMessage(full);
+        ++dispatched;
     }
 
-    rt->consecutive_errors = 0;
-    rt->next_attempt = now + std::chrono::seconds(25);
-    return true;
+    if (dispatched > 0 || skippedOwn > 0 || skippedAccounted > 0 || summaries > 0 ||
+        walk.skippedUnpositionable > 0) {
+        ALOG_INFO("email", "[" << rt->channel_name << "] poll pass: dispatched " << dispatched
+                  << " (" << summaries << " as summary only), own sent skipped " << skippedOwn
+                  << ", already accounted " << skippedAccounted
+                  << ", unusable stamp/id " << walk.skippedUnpositionable
+                  << " (" << walk.pages << " page(s), " << EmailWalkStopName(walk.stop) << ")");
+    }
+    return cleanPass();
 }
 
 void EmailAdapter::ProcessMessage(const Json::Value& msg) {
