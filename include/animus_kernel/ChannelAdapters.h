@@ -6,6 +6,7 @@
 #include "animus_kernel/ConnectionSupervisor.h"
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -142,6 +143,7 @@ public:
 
 protected:
     void RunLoop() override;
+    void OnInit(const ChannelState& state) override;
 
 private:
     // Supervisor-managed websocket (reconnect + loud transitions — #60 fix).
@@ -154,6 +156,45 @@ private:
     // only on the RunLoop thread - never concurrently.
     std::atomic<bool> m_pollFallbackActive{false};
     std::string m_pollOwnAddress;  // lazily-resolved self-send guard (poll)
+
+    // Poll-fallback replay guard (2026-12-04): the channel's persisted
+    // position in the inbox — its newest accounted message — and the lock
+    // that serialises every change to it. The websocket (supervisor thread)
+    // and the poll path (RunLoop thread) both move the cursor before they
+    // dispatch, so the lock also covers the runtime's dedup set and every
+    // config-store access for this adapter (AgentConfigStore has no locking
+    // of its own).
+    std::mutex m_cursorMutex;
+    channel_detail::EmailCursor m_cursor;
+    std::string m_cursorKey;  // config-store row channel.<name>.polling.cursor
+
+    enum class CursorSave { Saved, NoStore, Failed, NotNewer };
+    CursorSave PlaceCursorLocked(const channel_detail::EmailMessageKey& key,
+                                 bool enroll);
+
+    // The listing reader shared by enrollment and every poll pass.
+    // `error` receives the reason a page could not be read (empty otherwise).
+    std::function<channel_detail::EmailListingPage(const std::string& token)>
+    MakeListingFetcher(std::string& error);
+
+    // The inbox's own address (bare) for the poll path's self-send guard.
+    // Empty when it could not be read.
+    std::string OwnInboxAddress();
+
+    // The message behind a listing entry, read in full. The listing is a
+    // summary: its entries carry no body (no text, no html, no
+    // extracted_text — only a short preview), so the poll path reads a
+    // message before it dispatches it. `error` receives the reason it could
+    // not be read (empty otherwise); `out` is left untouched on failure.
+    bool FetchFullMessage(const std::string& messageId, Json::Value& out,
+                          std::string& error);
+
+    // Enrollment: place an ABSENT cursor at the newest message the inbox
+    // already holds. Runs once at adapter start, before any transport
+    // exists, and again from a poll pass if that attempt failed.
+    // `detail` receives the reason for a failure (empty otherwise).
+    enum class EnrollResult { Enrolled, AlreadyEnrolled, ListingUnreadable, NotSaved };
+    EnrollResult EnrollCursor(std::string& detail);
 
     void PollLoop();   // explicit degraded mode (config transport=poll)
     bool PollOnce();   // one HTTP poll pass (shared by both poll modes)
