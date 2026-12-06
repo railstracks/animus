@@ -363,6 +363,9 @@ function loadIrcConfig(cfg: Record<string, any>): void {
   formData.value.irc_use_tls = String(cfg.use_tls ?? 'false') === 'true';
 }
 
+// The update route keeps every stored key a request leaves out (#367), so a
+// field the user emptied is sent as null to clear it. A secret left blank is
+// left out instead, which keeps the stored secret.
 function buildConfig(): Record<string, unknown> {
   const type = formData.value.type;
   let cfg: Record<string, unknown> = {};
@@ -405,7 +408,7 @@ function buildConfig(): Record<string, unknown> {
     // Never overwrite an existing token with an empty string
     if (formData.value.mastodon_access_token) cfg.access_token = formData.value.mastodon_access_token;
     const poll = Number(formData.value.mastodon_poll_interval);
-    if (poll && poll >= 15) cfg.poll_interval = poll;
+    cfg.poll_interval = poll && poll >= 15 ? poll : null;
     return cfg;
   }
   if (type === 'email') {
@@ -423,7 +426,7 @@ function buildConfig(): Record<string, unknown> {
       tier: formData.value.twitter_tier || 'free',
       agent_id: formData.value.agent_id || '',
     };
-    if (formData.value.twitter_client_id) cfg.client_id = formData.value.twitter_client_id;
+    cfg.client_id = formData.value.twitter_client_id || null;
     if (formData.value.twitter_client_secret) cfg.client_secret = formData.value.twitter_client_secret;
     if (formData.value.twitter_access_token) cfg.access_token = formData.value.twitter_access_token;
     if (formData.value.twitter_refresh_token) cfg.refresh_token = formData.value.twitter_refresh_token;
@@ -438,15 +441,18 @@ function buildConfig(): Record<string, unknown> {
       monitor_all_channels: String(formData.value.discord_monitor_all_channels),
     };
     if (formData.value.discord_bot_token) cfg.bot_token = formData.value.discord_bot_token;
-    if (formData.value.discord_application_id) cfg.application_id = formData.value.discord_application_id;
+    cfg.application_id = formData.value.discord_application_id || null;
     const monitored = formData.value.discord_monitored_channels
       .split(/[\n,]/).map((x) => x.trim()).filter((x) => x.length > 0);
-    if (monitored.length > 0) cfg.monitored_channels = monitored;
+    cfg.monitored_channels = monitored.length > 0 ? monitored : null;
     if (formData.value.discord_dm_whitelist_enabled) {
       cfg.dm_whitelist_enabled = 'true';
       const users = formData.value.discord_allowed_dm_users
         .split(/[\n,]/).map((x) => x.trim()).filter((x) => x.length > 0);
-      if (users.length > 0) cfg.allowed_dm_users = users;
+      cfg.allowed_dm_users = users.length > 0 ? users : null;
+    } else {
+      cfg.dm_whitelist_enabled = null;
+      cfg.allowed_dm_users = null;
     }
     return cfg;
   }
@@ -461,12 +467,12 @@ function buildConfig(): Record<string, unknown> {
     if (formData.value.slack_app_token) cfg.app_token = formData.value.slack_app_token;
     const monitored = formData.value.slack_monitored_channels
       .split(/[\n,]/).map((x) => x.trim()).filter((x) => x.length > 0);
-    if (monitored.length > 0) cfg.monitored_channels = monitored;
+    cfg.monitored_channels = monitored.length > 0 ? monitored : null;
     return cfg;
   }
   if (type === 'whatsapp') {
     cfg = { agent_id: formData.value.agent_id || '' };
-    if (formData.value.whatsapp_auth_dir) cfg.auth_dir = formData.value.whatsapp_auth_dir;
+    cfg.auth_dir = formData.value.whatsapp_auth_dir || null;
     return cfg;
   }
   if (type === 'moltbook') {
@@ -484,14 +490,11 @@ function buildConfig(): Record<string, unknown> {
       respond_in_group_on_mention: String(formData.value.nextcloud_respond_in_group_on_mention),
     };
     if (formData.value.nextcloud_app_password) cfg.app_password = formData.value.nextcloud_app_password;
-    if (formData.value.nextcloud_group_mention_trigger.trim()) {
-      cfg.group_mention_trigger = formData.value.nextcloud_group_mention_trigger.trim();
-    }
+    const trigger = formData.value.nextcloud_group_mention_trigger.trim();
+    cfg.group_mention_trigger = trigger ? trigger : null;
     const tokens = formData.value.nextcloud_watch_tokens
       .split(/[\n,]/).map((x) => x.trim()).filter((x) => x.length > 0);
-    if (tokens.length > 0) {
-      cfg.watch_tokens = JSON.stringify(tokens);
-    }
+    cfg.watch_tokens = tokens.length > 0 ? JSON.stringify(tokens) : null;
     return cfg;
   }
   return cfg;
