@@ -4,6 +4,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace animus::kernel;
@@ -716,6 +717,117 @@ void TestFindNewestEmail() {
 }
 
 // ============================================================================
+// Channel config update (#367)
+// ============================================================================
+
+void TestMergeChannelConfigUpdate() {
+    std::cerr << "  TestMergeChannelConfigUpdate...";
+    using channel_detail::MergeChannelConfigUpdate;
+    using channel_detail::WithoutNullMembers;
+    const auto Obj = [](std::vector<std::pair<std::string, Json::Value>> items) {
+        Json::Value v(Json::objectValue);
+        for (const auto& kv : items) v[kv.first] = kv.second;
+        return v;
+    };
+    Json::Value rooms(Json::arrayValue);
+    rooms.append("room-a");
+    const Json::Value stored = Obj({
+        {"server_url", "https://cloud.example.test"},
+        {"app_password", "stored-password"},
+        {"notify_calls", "true"},
+        {"watch_tokens", rooms},
+    });
+    const Json::Value null;
+
+    // A request that leaves keys out.
+    const Json::Value a = MergeChannelConfigUpdate(
+        stored, Obj({{"server_url", "https://other.example.test"}}));
+    Assert(a["server_url"].asString() == "https://other.example.test",
+           "(a) a sent key overwrites its stored value");
+    Assert(a["app_password"].asString() == "stored-password",
+           "(b) a secret the request leaves out is kept");
+    Assert(a["notify_calls"].asString() == "true" && a["watch_tokens"] == rooms,
+           "(c) keys the request leaves out are kept");
+
+    // A blank or masked secret is unchanged; a new value replaces it.
+    Assert(MergeChannelConfigUpdate(stored, Obj({{"app_password", ""}}))["app_password"].asString()
+               == "stored-password",
+           "(d) a blank secret keeps the stored value");
+    Assert(MergeChannelConfigUpdate(stored, Obj({{"app_password", "***"}}))["app_password"].asString()
+               == "stored-password",
+           "(e) a masked secret keeps the stored value");
+    Assert(MergeChannelConfigUpdate(stored, Obj({{"app_password", "new-password"}}))["app_password"]
+               .asString() == "new-password",
+           "(f) a new secret value replaces the stored one");
+
+    // The blank secret a form sends for a channel that never had one stays
+    // blank, as the route did before #367.
+    const Json::Value bare = Obj({{"server_url", "https://cloud.example.test"}});
+    const Json::Value g = MergeChannelConfigUpdate(bare, Obj({{"app_password", ""}}));
+    Assert(g.isMember("app_password") && g["app_password"].asString().empty(),
+           "(g) a blank secret with nothing stored stays blank");
+
+    // null removes a key.
+    const Json::Value h = MergeChannelConfigUpdate(stored, Obj({{"notify_calls", null}}));
+    Assert(!h.isMember("notify_calls"), "(h) null removes a stored key");
+    Assert(h["app_password"].asString() == "stored-password" && h.isMember("watch_tokens"),
+           "(i) removing one key leaves the others");
+    Assert(!MergeChannelConfigUpdate(stored, Obj({{"stt_url", null}})).isMember("stt_url"),
+           "(j) null for a key that is not stored is a no-op");
+    Assert(!MergeChannelConfigUpdate(stored, Obj({{"app_password", null}})).isMember("app_password"),
+           "(k) null removes a secret too");
+
+    // Neither argument is changed; odd shapes give an object.
+    Json::Value storedCopy = stored;
+    Json::Value requestCopy = Obj({{"server_url", "x"}, {"notify_calls", null}});
+    const Json::Value n = MergeChannelConfigUpdate(storedCopy, requestCopy);
+    Assert(storedCopy == stored, "(l) the stored config is not changed");
+    Assert(requestCopy.isMember("notify_calls") && requestCopy["notify_calls"].isNull(),
+           "(m) the request is not changed");
+    Assert(n["server_url"].asString() == "x" && !n.isMember("notify_calls"),
+           "(n) the merge result carries the change and the removal");
+    const Json::Value notObject("text");
+    Assert(MergeChannelConfigUpdate(stored, notObject) == stored,
+           "(o) a request that is not an object leaves the stored config as it was");
+    Assert(MergeChannelConfigUpdate(notObject, Obj({})).isObject(),
+           "(p) a stored config that is not an object yields an object");
+
+    // A nested object is replaced as a whole, not merged.
+    Json::Value nestedOld(Json::objectValue);
+    nestedOld["enabled"] = true;
+    nestedOld["max_delay_ms"] = 60000;
+    Json::Value nestedNew(Json::objectValue);
+    nestedNew["enabled"] = false;
+    const Json::Value q = MergeChannelConfigUpdate(Obj({{"reconnect", nestedOld}}),
+                                                   Obj({{"reconnect", nestedNew}}));
+    Assert(q["reconnect"] == nestedNew, "(q) a nested object is replaced as a whole");
+
+    // The form's save on a Talk channel: no password in the request, a key
+    // set through the API left out, one field cleared.
+    const Json::Value r = MergeChannelConfigUpdate(
+        stored, Obj({{"server_url", "https://cloud.example.test"},
+                     {"username", "agent"},
+                     {"app_password", ""},
+                     {"watch_tokens", null}}));
+    Assert(r["app_password"].asString() == "stored-password"
+               && r["notify_calls"].asString() == "true",
+           "(r) a form-shaped save keeps the secret and the key set through the API");
+    Assert(!r.isMember("watch_tokens"), "(s) a cleared field is removed");
+
+    // Create: a null member is "not set".
+    const Json::Value t = WithoutNullMembers(
+        Obj({{"server_url", "https://cloud.example.test"}, {"notify_calls", null}}));
+    Assert(!t.isMember("notify_calls")
+               && t["server_url"].asString() == "https://cloud.example.test",
+           "(t) a null member is not stored on create");
+    Assert(WithoutNullMembers(stored) == stored,
+           "(u) a config without null members is unchanged");
+    Assert(WithoutNullMembers(notObject) == notObject,
+           "(v) a config that is not an object is returned as it was");
+    std::cerr << " done\n";
+}
+
+// ============================================================================
 // Main
 // ============================================================================
 int main() {
@@ -740,6 +852,7 @@ int main() {
     TestIsOwnEmail();
     TestWalkEmailListing();
     TestFindNewestEmail();
+    TestMergeChannelConfigUpdate();
 
     std::cerr << "\n";
     if (g_failures > 0) {

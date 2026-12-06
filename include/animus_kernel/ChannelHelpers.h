@@ -44,6 +44,53 @@ inline int64_t GetInt(const Json::Value& v, const std::string& key, int64_t def 
     return def;
 }
 
+// Secret keys that the admin channel API masks on output and treats as
+// "unchanged" when a config update sends them blank or masked.
+inline bool IsMaskedChannelSecret(const std::string& key) {
+    static const std::set<std::string> kMaskedSecrets = {
+        "access_token", "app_password", "server_password", "client_secret",
+        "refresh_token", "api_key", "bot_token"};
+    return kMaskedSecrets.count(key) != 0;
+}
+
+// Config-update semantics of the admin channel route (PATCH
+// /api/v1/channels/{name}), #367. The stored config is the base and the
+// request is applied on top of it, one top-level key at a time:
+//   - a key the request leaves out keeps its stored value, so a form that
+//     sends only its own fields no longer removes keys set through the API;
+//   - a secret sent blank or as the mask "***" keeps its stored value;
+//   - a null removes the key (the way to clear a field).
+// A nested object is replaced as a whole, not merged.
+inline Json::Value MergeChannelConfigUpdate(const Json::Value& stored,
+                                            const Json::Value& request) {
+    Json::Value merged = stored.isObject() ? stored : Json::Value(Json::objectValue);
+    if (!request.isObject()) return merged;
+    for (const auto& key : request.getMemberNames()) {
+        const Json::Value& value = request[key];
+        if (IsMaskedChannelSecret(key) && value.isString() && merged.isMember(key)
+            && (value.asString().empty() || value.asString() == "***")) {
+            continue;
+        }
+        if (value.isNull()) {
+            merged.removeMember(key);
+            continue;
+        }
+        merged[key] = value;
+    }
+    return merged;
+}
+
+// The admin form sends null for a field the user left empty. On create
+// there is no stored config to merge onto, so a null is simply "not set".
+inline Json::Value WithoutNullMembers(const Json::Value& config) {
+    if (!config.isObject()) return config;
+    Json::Value out = config;
+    for (const auto& key : config.getMemberNames()) {
+        if (config[key].isNull()) out.removeMember(key);
+    }
+    return out;
+}
+
 inline std::string UrlEncode(const std::string& input) {
     std::string result;
     for (char c : input) {
