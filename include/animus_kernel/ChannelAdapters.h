@@ -330,6 +330,25 @@ public:
                                         const std::string& displayName,
                                         const std::string& roomToken);
 
+    // #370: the room watch list (`watch_tokens`). Two stored shapes of one
+    // setting used to mean opposite things: an array of room tokens, or
+    // that array encoded as a string (the shape the admin form writes). The
+    // poll loop read the string only, so a stored array parsed to no tokens
+    // — and no tokens means no filter, i.e. every room on the server. This
+    // seam reads both shapes and reports a value it could not read in full,
+    // so the loop logs it instead of following every room without a trace.
+    // Public static (DetectVoiceNote pattern).
+    struct WatchTokens {
+        // The room tokens that could be read, in stored order. Empty means
+        // "every room", the meaning an empty list has.
+        std::vector<std::string> tokens;
+        // Empty when nothing is wrong. Otherwise one sentence for the
+        // warning line. It names the fault, never the stored value.
+        std::string problem;
+    };
+
+    static WatchTokens ParseWatchTokens(const Json::Value& config);
+
     // #324 acceptance fix (Nov 18): DAV GET candidate targets for a shared
     // file name, from a received-shares JSON array. Composer-sent voice
     // notes arrive as the sender's per-room FOLDER share (room share type

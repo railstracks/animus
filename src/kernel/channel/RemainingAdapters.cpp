@@ -1566,15 +1566,21 @@ void NextcloudAdapter::RunLoop() {
     const bool notifyCalls =
         GetString(rt->config, "notify_calls", "false") == "true";
 
-    // Parse watch_tokens
-    std::vector<std::string> watchTokens;
-    std::string watchTokensJson = GetString(rt->config, "watch_tokens");
-    if (!watchTokensJson.empty()) {
-        auto arr = ParseJson(watchTokensJson);
-        if (arr.isArray()) {
-            for (Json::ArrayIndex i = 0; i < arr.size(); ++i)
-                if (arr[i].isString()) watchTokens.push_back(arr[i].asString());
-        }
+    // #370: the watch list in both stored shapes — an array of room
+    // tokens, or that array encoded as a string (what the admin form
+    // writes). A list that could not be read in full is logged here once,
+    // instead of passing as "every room" without a trace.
+    const auto watch = ParseWatchTokens(rt->config);
+    std::vector<std::string> watchTokens = watch.tokens;
+    if (!watch.problem.empty()) {
+        ALOG_WARNING("nextcloud", "[" << rt->channel_name << "] watch_tokens "
+                      << watch.problem << " — following "
+                      << (watchTokens.empty()
+                              ? std::string("every room")
+                              : std::to_string(watchTokens.size()) +
+                                    " room(s) that could be read")
+                      << ". Expected a JSON array of room tokens, or that "
+                         "array as a string.");
     }
 
     auto isDm = [](int convType) { return convType == 1 || convType == 6; };
@@ -2041,6 +2047,85 @@ std::string EncodeDavPath(const std::string& path) {
     return out;
 }
 }  // namespace
+
+// static
+NextcloudAdapter::WatchTokens NextcloudAdapter::ParseWatchTokens(
+        const Json::Value& config) {
+    WatchTokens out;
+
+    if (!config.isMember("watch_tokens") || config["watch_tokens"].isNull())
+        return out;  // not set: every room, nothing to report
+
+    const Json::Value& stored = config["watch_tokens"];
+
+    // Adds a fault to the report; a second fault is joined with a
+    // semicolon.
+    auto report = [&out](const std::string& fault) {
+        if (!out.problem.empty()) out.problem += "; ";
+        out.problem += fault;
+    };
+
+    // One pass over a list of either shape: a string member is a token,
+    // anything else is left out and counted.
+    int skipped = 0;
+    auto readMembers = [&out, &skipped](const Json::Value& list) {
+        for (Json::ArrayIndex i = 0; i < list.size(); ++i) {
+            if (list[i].isString()) out.tokens.push_back(list[i].asString());
+            else ++skipped;
+        }
+    };
+
+    // Parses the text of the string shape. A strict parse also fails when
+    // other text follows the complete document. The default parse accepts
+    // that, and on a document that is cut short it returns false but keeps
+    // the part it read.
+    auto parses = [](const std::string& text, bool strict, Json::Value& value) {
+        Json::CharReaderBuilder builder;
+        builder["failIfExtra"] = strict;
+        std::istringstream stream(text);
+        std::string errors;
+        return Json::parseFromStream(builder, stream, &value, &errors);
+    };
+
+    if (stored.isString()) {
+        const std::string text = stored.asString();
+        // A blank string is "not set", the same as an absent key.
+        const bool blank = std::all_of(text.begin(), text.end(),
+            [](unsigned char c) { return std::isspace(c) != 0; });
+        if (blank) return out;
+
+        Json::Value whole;
+        if (parses(text, true, whole) && whole.isArray()) {
+            readMembers(whole);
+        } else {
+            // Not one complete list. The default parse is the one the poll
+            // loop relied on before this change, and on a document that is
+            // cut short it still leaves the part it read. That part is read
+            // here too, so a broken list never turns into "every room"
+            // where it used to restrict.
+            report("is not one complete list");
+            Json::Value left;
+            parses(text, false, left);
+            if (left.isArray()) {
+                readMembers(left);
+            } else {
+                out.problem = "is not a list of room tokens";
+                return out;
+            }
+        }
+    } else if (stored.isArray()) {
+        readMembers(stored);
+    } else {
+        out.problem = "is not a list of room tokens";
+        return out;
+    }
+
+    if (skipped > 0) {
+        report(std::to_string(skipped) +
+            " member(s) of the list are not strings and were ignored");
+    }
+    return out;
+}
 
 // static
 NextcloudAdapter::CallNotice NextcloudAdapter::EvaluateCallNotice(

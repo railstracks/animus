@@ -1497,6 +1497,22 @@ if(ANIMUS_BUILD_TESTS)
     )
     add_test(NAME NextcloudCallNoticeTests COMMAND animus_nextcloud_call_notice_tests)
 
+    # #370: offline unit gates for the Talk room watch list — the two
+    # stored shapes of `watch_tokens` (an array, or that array encoded as
+    # a string) read the same, and a value that cannot be read is reported.
+    add_executable(animus_nextcloud_watch_list_tests
+      tests/NextcloudWatchListTests.cpp
+    )
+    target_link_libraries(animus_nextcloud_watch_list_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_nextcloud_watch_list_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_nextcloud_watch_list_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME NextcloudWatchListTests COMMAND animus_nextcloud_watch_list_tests)
+
     # #337 follow-up, own-message skip by user id: offline unit gates for the
     # account-identity seam — the /cloud/user payload -> user id parse, and
     # the login-name-or-user-id self test the Talk poll loop applies to own
