@@ -363,6 +363,24 @@ function loadIrcConfig(cfg: Record<string, any>): void {
   formData.value.irc_use_tls = String(cfg.use_tls ?? 'false') === 'true';
 }
 
+// #370: the stored watch list has two shapes — a JSON array of room
+// tokens, or that array encoded as a string, which is what buildConfig()
+// writes. Read both into the one-token-per-line text of the form field.
+// Anything else reads as an empty field, as before.
+function watchTokensToText(stored: unknown): string {
+  let list: unknown = stored;
+  if (typeof stored === 'string') {
+    try {
+      list = JSON.parse(stored);
+    } catch {
+      return '';
+    }
+  }
+  return Array.isArray(list)
+    ? list.filter((item) => typeof item === 'string').join('\n')
+    : '';
+}
+
 // The update route keeps every stored key a request leaves out (#367), so a
 // field the user emptied is sent as null to clear it. A secret left blank is
 // left out instead, which keeps the stored secret.
@@ -621,18 +639,10 @@ function openEdit(item: ChannelInfo): void {
     formData.value.nextcloud_respond_in_dm = String(cfg.respond_in_dm ?? 'true') === 'true';
     formData.value.nextcloud_respond_in_group_on_mention = String(cfg.respond_in_group_on_mention ?? 'true') === 'true';
     formData.value.nextcloud_group_mention_trigger = String(cfg.group_mention_trigger ?? '');
-    // Parse watch_tokens (stored as JSON array string)
-    const wtStr = String(cfg.watch_tokens ?? '');
-    if (wtStr) {
-      try {
-        const arr = JSON.parse(wtStr);
-        formData.value.nextcloud_watch_tokens = Array.isArray(arr) ? arr.join('\n') : '';
-      } catch {
-        formData.value.nextcloud_watch_tokens = '';
-      }
-    } else {
-      formData.value.nextcloud_watch_tokens = '';
-    }
+    // #370: watch_tokens is stored as a JSON array or as that array encoded
+    // as a string (the shape this form writes). Read both, so a list stored
+    // through the API shows up here instead of as an empty field.
+    formData.value.nextcloud_watch_tokens = watchTokensToText(cfg.watch_tokens);
     formData.value.agent_id = String(cfg.agent_id ?? '');
   }
 
