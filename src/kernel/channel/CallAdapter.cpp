@@ -680,7 +680,9 @@ bool CallAdapter::TryAutoJoin(const std::string& roomToken,
                               const std::string& fromUser) {
     const std::string policy = [&] {
         std::lock_guard<std::mutex> lock(m_mutex);
-        return GetString(m_config, "join_policy", "auto_owner");
+        // #369: a channel that sets no join policy exposes nothing until
+        // someone sets one. "manual" fails closed to the tool verb.
+        return GetString(m_config, "join_policy", "manual");
     }();
     bool fromOwner = false;
     {
@@ -693,8 +695,12 @@ bool CallAdapter::TryAutoJoin(const std::string& roomToken,
         }
     }
     if (EvaluateJoinPolicy(policy, fromOwner) != JoinDecision::AutoAccept) {
-        ALOG_INFO("calls", "Ring from non-owner (" << fromUser << ") — "
-                  "policy " << policy << " requires call.join");
+        // The owner's ring lands here too when the policy is manual, which
+        // is the default — so the line says who rang.
+        ALOG_INFO("calls", "Ring from "
+                  << (fromOwner ? "the owner" : "a non-owner") << " ("
+                  << fromUser << ") — policy " << policy
+                  << " requires call.join");
         return false;
     }
     std::string err;
