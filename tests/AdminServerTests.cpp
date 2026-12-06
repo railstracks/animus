@@ -2515,6 +2515,157 @@ int TestAdminServerAndAgentApi() {
         closeIfOpen(obsFdReplay);
     }
 
+    // ===================================================================
+    // #367: a channel config update merges onto the stored config. The
+    // admin form leaves a blank secret and every key it has no field for
+    // out of its request; a null clears a key.
+    // ===================================================================
+    {
+        struct HttpResult {
+            bool sent;
+            int code;
+            std::string body;
+        };
+        const auto request = [&](const std::string& method, const std::string& path,
+                                 const std::string& jsonBody) {
+            HttpResult r;
+            r.code = 0;
+            r.sent = HttpRequest(config.admin.host, config.admin.port, method, path,
+                                 jsonBody, &r.code, &r.body);
+            return r;
+        };
+        int failCode = 0;
+        std::string failMsg;
+        const auto check = [&](bool ok, int code, const std::string& what) {
+            if (!ok && failCode == 0) {
+                failCode = code;
+                failMsg = what;
+            }
+            return ok;
+        };
+        const std::string::size_type npos = std::string::npos;
+        const std::string a = "/api/v1/channels/merge367a";
+        const std::string b = "/api/v1/channels/merge367b";
+        const std::string createA =
+            R"({"name":"merge367a","type":"nextcloud","enabled":false,"config":{"server_url":"https://cloud.example.test","username":"agent","app_password":"test-only-app-password","notify_calls":"true","stt_url":"http://stt.example.test:8080"}})";
+        // What the admin form sends for a Talk channel when the password
+        // field is left blank: the keys it has fields for, and no password.
+        const std::string formSave =
+            R"({"config":{"agent_id":"","server_url":"https://cloud.example.test","username":"agent","respond_in_dm":"true","respond_in_group_on_mention":"true"}})";
+        const auto has = [&](const HttpResult& r, const std::string& needle) {
+            return r.body.find(needle) != npos;
+        };
+
+        HttpResult r = request("POST", "/api/v1/channels", createA);
+        bool ok = check(r.sent, 3670, "the create request did not complete");
+        ok = ok && check(r.code == 201, 3671,
+                         "create returned " + std::to_string(r.code) + ": " + r.body);
+
+        // 1. A form-shaped save is accepted and keeps what it does not send.
+        r = request("PATCH", a, formSave);
+        ok = ok && check(r.sent, 3672, "the form-shaped update did not complete");
+        ok = ok && check(r.code == 200, 3673,
+                         "a form-shaped update was rejected (before #367 the app password "
+                         "was required again): " + std::to_string(r.code) + " " + r.body);
+        r = request("GET", a, "");
+        ok = ok && check(r.code == 200, 3674,
+                         "read-back after the form-shaped update returned "
+                             + std::to_string(r.code));
+        ok = ok && check(has(r, "\"app_password\":\"***\""), 3675,
+                         "the stored app password was not kept: " + r.body);
+        ok = ok && check(has(r, "\"notify_calls\":\"true\""), 3676,
+                         "notify_calls (set through the API) was dropped: " + r.body);
+        ok = ok && check(has(r, "\"stt_url\":\"http://stt.example.test:8080\""), 3677,
+                         "stt_url (set through the API) was dropped: " + r.body);
+
+        // 2. A sent key overwrites its stored value; the rest stays.
+        r = request("PATCH", a, R"({"config":{"username":"agent2"}})");
+        ok = ok && check(r.sent && r.code == 200, 3678,
+                         "a single-key update returned " + std::to_string(r.code));
+        r = request("GET", a, "");
+        ok = ok && check(has(r, "\"username\":\"agent2\""), 3679,
+                         "the sent key did not overwrite its stored value: " + r.body);
+        ok = ok && check(has(r, "\"notify_calls\":\"true\""), 3680,
+                         "a single-key update dropped another key: " + r.body);
+
+        // 3. A blank or masked secret is unchanged.
+        r = request("PATCH", a, R"({"config":{"app_password":""}})");
+        ok = ok && check(r.sent && r.code == 200, 3681,
+                         "an update with a blank secret returned " + std::to_string(r.code));
+        r = request("PATCH", a, R"({"config":{"app_password":"***"}})");
+        ok = ok && check(r.sent && r.code == 200, 3682,
+                         "an update with a masked secret returned " + std::to_string(r.code));
+        r = request("GET", a, "");
+        ok = ok && check(has(r, "\"app_password\":\"***\""), 3683,
+                         "a blank or masked secret did not keep the stored value: " + r.body);
+
+        // 4. A null removes a key.
+        r = request("PATCH", a, R"({"config":{"notify_calls":null}})");
+        ok = ok && check(r.sent && r.code == 200, 3684,
+                         "an update with a null returned " + std::to_string(r.code));
+        r = request("GET", a, "");
+        ok = ok && check(!has(r, "\"notify_calls\""), 3685,
+                         "a null did not remove the key: " + r.body);
+        ok = ok && check(has(r, "\"stt_url\""), 3686,
+                         "removing one key removed another: " + r.body);
+
+        // 5. A config that is not an object is rejected, not ignored.
+        r = request("PATCH", a, R"({"config":"not-an-object"})");
+        ok = ok && check(r.sent && r.code == 400, 3687,
+                         "a config that is not an object returned "
+                             + std::to_string(r.code));
+
+        // 6. On create, a null member is "not set", not a stored null.
+        r = request("POST", "/api/v1/channels",
+                    R"({"name":"merge367b","type":"nextcloud","enabled":false,"config":{"server_url":"https://cloud.example.test","username":"agent","app_password":"test-only-app-password","notify_calls":null}})");
+        ok = ok && check(r.sent && r.code == 201, 3688,
+                         "create with a null member returned " + std::to_string(r.code)
+                             + ": " + r.body);
+        r = request("GET", b, "");
+        ok = ok && check(r.code == 200 && !has(r, "\"notify_calls\""), 3689,
+                         "a null member was stored on create: " + r.body);
+
+        // 7. A type whose validation does not require the secret. Before
+        // #367 an edit-save on such a type returned 200 and the stored
+        // token was gone.
+        const std::string c = "/api/v1/channels/merge367c";
+        r = request("POST", "/api/v1/channels",
+                    R"({"name":"merge367c","type":"telegram","enabled":false,)"
+                    R"("config":{"api_id":"1","api_hash":"test-only-api-hash",)"
+                    R"("access_token":"test-only-access-token"}})");
+        ok = ok && check(r.sent && r.code == 201, 3690,
+                         "create of a channel whose secret is not required returned "
+                             + std::to_string(r.code) + ": " + r.body);
+        r = request("PATCH", c, R"({"config":{"agent_id":""}})");
+        ok = ok && check(r.sent && r.code == 200, 3691,
+                         "an update that leaves the token out returned "
+                             + std::to_string(r.code) + ": " + r.body);
+        r = request("GET", c, "");
+        ok = ok && check(r.code == 200 && has(r, "\"access_token\":\"***\""), 3692,
+                         "the stored token was dropped by an update that left it "
+                             "out: " + r.body);
+
+        // 8. On create, a config that is not an object is rejected too.
+        r = request("POST", "/api/v1/channels",
+                    R"({"name":"merge367d","type":"nextcloud","enabled":false,)"
+                    R"("config":"not-an-object"})");
+        ok = ok && check(r.sent && r.code == 400, 3693,
+                         "create with a config that is not an object returned "
+                             + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(has(r, "config must be an object"), 3694,
+                         "the rejection does not say what is wrong: " + r.body);
+
+        // Clean up whatever was created.
+        request("DELETE", a, "");
+        request("DELETE", b, "");
+        request("DELETE", c, "");
+
+        if (!ok) {
+            kernel.Stop();
+            return Fail(failCode, "#367 channel config update: " + failMsg);
+        }
+    }
+
     kernel.Stop();
 
     if (!std::filesystem::exists(cfgPath)) {
