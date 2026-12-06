@@ -410,10 +410,13 @@ public:
 
     // --- Join policy (decision 2) — pure, unit-tested ---
     enum class JoinDecision { AutoAccept, RequireToolCall };
-    /// "auto_owner" (0.5 default): auto-accept invites from the owner's
-    /// account only; everything else needs the call.join tool verb.
-    /// "manual": everything needs the tool verb. Unknown policies fail
-    /// closed to manual. Self-initiated calls are structurally absent in
+    /// "manual" (the default, #369): everything needs the call.join tool
+    /// verb. A channel that sets no policy, or an empty one, runs on this,
+    /// so a new calls channel exposes nothing until someone sets a policy.
+    /// "auto_owner": auto-accept invites from the owner's account only
+    /// (the users in owner_users); everything else needs the tool verb.
+    /// Unknown policies fail closed to manual. Self-initiated calls are
+    /// structurally absent in
     /// v1 — no join path exists without an invite or a tool call.
     static JoinDecision EvaluateJoinPolicy(const std::string& policy,
                                             bool fromOwner);

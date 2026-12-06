@@ -637,7 +637,11 @@ struct Fixture {
     std::string startError;
     std::string baseUrl;
 
-    Fixture() {
+    // #369: joinPolicy is the stored policy, or nullptr for a channel that
+    // sets no join_policy key, which is the default case. owners, when
+    // given, is the channel's owner_users.
+    explicit Fixture(const char* joinPolicy = "manual",
+                     const std::vector<std::string>& owners = {}) {
         // Both fakes are loopback, which HttpClient refuses by default.
         http.SetAllowPrivateAddresses(true);
         if (!ws.Start() || !ocs.Start()) {
@@ -654,7 +658,12 @@ struct Fixture {
         state.config["nextcloud_url"] = baseUrl;
         state.config["username"] = kUser;
         state.config["app_password"] = kPassword;
-        state.config["join_policy"] = "manual";
+        if (joinPolicy) state.config["join_policy"] = joinPolicy;
+        if (!owners.empty()) {
+            state.config["owner_users"] = Json::Value(Json::arrayValue);
+            for (const auto& owner : owners)
+                state.config["owner_users"].append(owner);
+        }
         started = adapter.Start(state, &startError);
     }
 };
@@ -669,6 +678,17 @@ JoinOutcome RunJoin(Fixture& f, const std::string& room) {
     JoinOutcome out;
     LogCapture capture;
     out.joined = f.adapter.JoinCall(room, &out.error);
+    out.log = capture.str();
+    return out;
+}
+
+// #369: one ring handed to the invite hook, under log capture. The hook
+// drops the join error it gets, so out.error stays empty.
+JoinOutcome RunAutoJoin(Fixture& f, const std::string& room,
+                       const std::string& from) {
+    JoinOutcome out;
+    LogCapture capture;
+    out.joined = f.adapter.TryAutoJoin(room, from);
     out.log = capture.str();
     return out;
 }
@@ -956,20 +976,108 @@ void ScenarioTransportFailure(Fixture& f) {
 
 } // namespace
 
-int main() {
-    Fixture f;
-    if (!f.started) {
-        std::cout << "[FAIL] fixture up: " << f.startError << "\n";
-        return 1;
-    }
-    check(true, "fixture: fake Talk + fake signaling listening on loopback, adapter "
-                "armed on the public lane");
+// #369: the default for join_policy. A channel that sets no policy must
+// not auto-join a ring, not even its owner's: exposure is set explicitly.
+// The second fixture is the control, the same owner with auto_owner set,
+// and shows that this path can join at all.
+void ScenarioDefaultJoinPolicy() {
+    const std::string other = "another-seat";
+    std::cout << "\n-- join_policy default: no policy set -> the owner's ring "
+                 "is not auto-joined\n";
+    {
+        Fixture f{nullptr, {kUser}};
+        if (!f.started) {
+            check(false, "default: fixture up without a join_policy key — " +
+                             f.startError);
+            return;
+        }
+        const size_t base = f.ocs.Requests().size();
+        const size_t conns = f.ws.Conns().size();
 
-    ScenarioRefused(f);
-    ScenarioAccepted(f);
-    ScenarioReusableSeat(f);
-    ScenarioNoCookies(f);
-    ScenarioTransportFailure(f);
+        const JoinOutcome out = RunAutoJoin(f, "roomDefault", kUser);
+        check(!out.joined, "default: TryAutoJoin declines the owner's ring");
+        check(f.ocs.Requests().size() == base,
+              "default: no request reached the server (got " +
+                  std::to_string(f.ocs.Requests().size() - base) + ")");
+        check(f.ws.Conns().size() == conns,
+              "default: no signaling connection was opened");
+        const Json::Value st = f.adapter.CallStatus();
+        check(!st["in_call"].asBool(), "default: CallStatus reports no call");
+        check(Has(out.log, "Ring from the owner (" + kUser + ")") &&
+                  Has(out.log, "policy manual requires call.join"),
+              "default: the log names the ringer and the policy that declined");
+
+        // Counted from after the owner's ring, so this check fails only
+        // for its own reason.
+        const size_t afterOwner = f.ocs.Requests().size();
+        const JoinOutcome otherOut = RunAutoJoin(f, "roomDefault", other);
+        check(!otherOut.joined && f.ocs.Requests().size() == afterOwner,
+              "default: a ring from anyone else is declined the same way");
+        check(Has(otherOut.log, "Ring from a non-owner (" + other + ")"),
+              "default: the log says the ringer is not the owner");
+    }
+
+    std::cout << "\n-- join_policy default: the control, auto_owner set -> the "
+                 "owner's ring is auto-joined\n";
+    {
+        Fixture f{"auto_owner", {kUser}};
+        if (!f.started) {
+            check(false, "default control: fixture up with auto_owner — " +
+                             f.startError);
+            return;
+        }
+        const size_t base = f.ocs.Requests().size();
+        const size_t connIndex = f.ws.Conns().size();
+
+        const JoinOutcome out = RunAutoJoin(f, "roomOwner", kUser);
+        check(out.joined, "control: TryAutoJoin joins the owner's ring");
+        check(f.ocs.Requests().size() > base,
+              "control: the join reached the server (got " +
+                  std::to_string(f.ocs.Requests().size() - base) +
+                  " requests)");
+        const Json::Value st = f.adapter.CallStatus();
+        check(st["in_call"].asBool() && st["room"].asString() == "roomOwner" &&
+                  st["state"].asString() == "Joined",
+              "control: CallStatus = in call, room roomOwner, signaling Joined");
+        check(Has(out.log, "Call joined: roomOwner"),
+              "control: log says Call joined");
+        check(!Has(out.log, "[ERROR]"), "control: no error-level line");
+        check(!Has(out.log, kPassword) && !Has(out.log, kSecret),
+              "control: no app password, no cookie value in the log");
+
+        std::string err;
+        check(f.adapter.LeaveCall(&err),
+              "control: call.leave succeeds" +
+                  (err.empty() ? std::string() : " — " + err));
+        check(WaitForClose(f, connIndex),
+              "control: the leave closed the signaling connection");
+
+        const size_t afterLeave = f.ocs.Requests().size();
+        const JoinOutcome otherOut = RunAutoJoin(f, "roomOther", other);
+        check(!otherOut.joined && f.ocs.Requests().size() == afterLeave,
+              "control: auto_owner still declines a ring from anyone else");
+    }
+}
+
+int main() {
+    {
+        Fixture f;
+        if (!f.started) {
+            std::cout << "[FAIL] fixture up: " << f.startError << "\n";
+            return 1;
+        }
+        check(true, "fixture: fake Talk + fake signaling listening on loopback, adapter "
+                    "armed on the public lane");
+
+        ScenarioRefused(f);
+        ScenarioAccepted(f);
+        ScenarioReusableSeat(f);
+        ScenarioNoCookies(f);
+        ScenarioTransportFailure(f);
+    }
+
+    // #369: its own fixtures, started once the first one is gone.
+    ScenarioDefaultJoinPolicy();
 
     if (failures > 0) {
         std::cout << "CALL ADAPTER JOIN TESTS FAILED (" << failures << ")\n";
