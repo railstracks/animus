@@ -52,6 +52,18 @@ std::optional<LLMToken> ZaiProvider::ParseSSELine(
   return openai_compat::ParseSSELineWithReasoning(line);
 }
 
+// #365: tool calls of a complete (non-streaming) response. Same extraction
+// as the other OpenAI-style providers. The base default is a no-op, so an
+// unstreamed chain read an empty GetLastToolCalls() and ended the turn as if
+// the model had only written text.
+void ZaiProvider::ParseToolCallsFromResponse(
+    const std::string& body,
+    std::vector<LLMToolCall>& tool_calls,
+    std::string& finish_reason) const {
+  tool_calls = openai_compat::ParseToolCalls(body);
+  finish_reason = openai_compat::ExtractFinishReason(body);
+}
+
 std::vector<std::pair<std::string, std::string>>
 ZaiProvider::GetHeaders() const {
   auto headers = LLMProviderBase::GetHeaders();

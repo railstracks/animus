@@ -27,6 +27,7 @@
 #include "animus_kernel/llm/OpenAICodexProvider.h"
 #include "animus_kernel/llm/OpenAICompat.h"
 #include "animus_kernel/llm/OpenAIProvider.h"
+#include "animus_kernel/llm/ZaiProvider.h"
 #include "animus_kernel/KernelConfig.h"
 
 #include <json/json.h>
@@ -124,6 +125,16 @@ public:
   using OpenAICodexProvider::ParseResponse;
   using OpenAICodexProvider::ParseSSELine;
   using OpenAICodexProvider::GetEndpointURL;
+};
+
+// #365: the non-streaming tool-call step is protected.
+class TestableZaiProvider final : public ZaiProvider {
+public:
+  explicit TestableZaiProvider(const LLMProviderConfig& config)
+      : ZaiProvider(config) {}
+
+  using ZaiProvider::ParseResponse;
+  using ZaiProvider::ParseToolCallsFromResponse;
 };
 
 // ============================================================================
@@ -473,6 +484,121 @@ void TestOpenAICodexParseResponseAndStreamEvents() {
     FAIL("expected usage parsing from response.completed");
     return;
   }
+
+  PASS();
+}
+
+// ============================================================================
+// ZaiProvider — tool calls in a complete (non-streaming) response (#365)
+// ============================================================================
+
+// A complete chat-completion body in thinking mode: reasoning, no text, and
+// one tool call whose arguments string contains escaped quotes. Wire text
+// verbatim, as the non-streaming path receives it.
+static const std::string kZaiToolCallBody =
+    R"json({"choices":[{"index":0,"message":{"role":"assistant","content":null,)json"
+    R"json("reasoning_content":"Run the status check first.",)json"
+    R"json("tool_calls":[{"id":"call_demo_0001","type":"function","function":)json"
+    R"json({"name":"channels","arguments":"{\"action\":\"status\",\"platform_id\":\"calls:calls\"}"}}]},)json"
+    R"json("finish_reason":"tool_calls"}]})json";
+
+void TestZaiNonStreamingToolCall() {
+  TEST("ZaiProvider reads a tool call from a complete response (#365)");
+
+  LLMProviderConfig cfg;
+  cfg.provider_id = "zai";
+  cfg.base_url = "http://localhost:9999";
+  TestableZaiProvider provider(cfg);
+
+  std::vector<LLMToolCall> calls;
+  std::string finish;
+  provider.ParseToolCallsFromResponse(kZaiToolCallBody, calls, finish);
+
+  if (calls.size() != 1) {
+    FAIL("expected one tool call, got " << calls.size());
+    return;
+  }
+  if (calls[0].id != "call_demo_0001") { FAIL("tool call id"); return; }
+  if (calls[0].name != "channels") { FAIL("tool call name"); return; }
+  if (calls[0].arguments != R"json({"action":"status","platform_id":"calls:calls"})json") {
+    FAIL("tool call arguments: " << calls[0].arguments);
+    return;
+  }
+  if (finish != "tool_calls") { FAIL("finish_reason should be tool_calls"); return; }
+
+  // The reader the chain uses for text must not pick up the tool call.
+  std::string error;
+  const LLMMessage msg = provider.ParseResponse(kZaiToolCallBody, &error);
+  if (!error.empty()) {
+    FAIL("ParseResponse reported an error: " << error);
+    return;
+  }
+  if (!msg.content.empty()) { FAIL("content should be empty for a tool-call reply"); return; }
+  if (msg.thinking_content != "Run the status check first.") { FAIL("reasoning should be kept"); return; }
+
+  PASS();
+}
+
+void TestZaiNonStreamingTwoToolCalls() {
+  TEST("ZaiProvider reads two tool calls from one complete response (#365)");
+
+  LLMProviderConfig cfg;
+  cfg.provider_id = "zai";
+  cfg.base_url = "http://localhost:9999";
+  TestableZaiProvider provider(cfg);
+
+  const std::string body =
+      R"json({"choices":[{"index":0,"message":{"role":"assistant","content":"",)json"
+      R"json("reasoning_content":"Both at once.","tool_calls":[)json"
+      R"json({"id":"call_demo_0001","type":"function","function":{"name":"channels","arguments":"{}"}},)json"
+      R"json({"id":"call_demo_0002","type":"function","function":{"name":"diary",)json"
+      R"json("arguments":"{\"entry\":\"done\"}"}}]},"finish_reason":"tool_calls"}]})json";
+
+  std::vector<LLMToolCall> calls;
+  std::string finish;
+  provider.ParseToolCallsFromResponse(body, calls, finish);
+
+  if (calls.size() != 2) {
+    FAIL("expected two tool calls, got " << calls.size());
+    return;
+  }
+  if (calls[0].name != "channels" || calls[1].name != "diary") {
+    FAIL("tool call names or order");
+    return;
+  }
+  if (calls[1].id != "call_demo_0002") { FAIL("second tool call id"); return; }
+  if (calls[1].arguments != R"json({"entry":"done"})json") {
+    FAIL("second tool call arguments: " << calls[1].arguments);
+    return;
+  }
+  if (finish != "tool_calls") { FAIL("finish_reason should be tool_calls"); return; }
+
+  PASS();
+}
+
+void TestZaiNonStreamingTextOnly() {
+  TEST("ZaiProvider complete response without tool calls stays text-only (#365)");
+
+  LLMProviderConfig cfg;
+  cfg.provider_id = "zai";
+  cfg.base_url = "http://localhost:9999";
+  TestableZaiProvider provider(cfg);
+
+  const std::string body =
+      R"json({"choices":[{"index":0,"message":{"role":"assistant",)json"
+      R"json("content":"Seat is free.","reasoning_content":"Checked."},)json"
+      R"json("finish_reason":"stop"}]})json";
+
+  std::vector<LLMToolCall> calls;
+  std::string finish;
+  provider.ParseToolCallsFromResponse(body, calls, finish);
+  if (!calls.empty()) { FAIL("no tool call expected, got " << calls.size()); return; }
+  if (finish != "stop") { FAIL("finish_reason should be stop"); return; }
+
+  std::string error;
+  const LLMMessage msg = provider.ParseResponse(body, &error);
+  if (msg.content != "Seat is free.") { FAIL("content should be the reply text"); return; }
+  if (msg.thinking_content != "Checked.") { FAIL("reasoning should be kept"); return; }
 
   PASS();
 }
@@ -884,6 +1010,9 @@ int main() {
   TestOpenAICodexEndpointURL();
   TestOpenAICodexBuildRequestBody();
   TestOpenAICodexParseResponseAndStreamEvents();
+  TestZaiNonStreamingToolCall();
+  TestZaiNonStreamingTwoToolCalls();
+  TestZaiNonStreamingTextOnly();
   TestExtractJsonStringUnicodeEscapes();
   TestRetrySucceedsAfterTransientFailures();
   TestRetryExhaustionReportsAttempts();
