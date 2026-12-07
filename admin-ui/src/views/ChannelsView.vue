@@ -165,6 +165,7 @@ const formData = ref({
   nextcloud_respond_in_dm: true,
   nextcloud_respond_in_group_on_mention: true,
   nextcloud_group_mention_trigger: '',
+  nextcloud_notify_calls: false,
   // Common: message batching (Ticket 114)
   min_response_interval: 0,
   // Common: pre-chain aggregation window (ms) — burst arrivals batch into one turn
@@ -280,6 +281,7 @@ function resetForm(): void {
     nextcloud_respond_in_dm: true,
     nextcloud_respond_in_group_on_mention: true,
     nextcloud_group_mention_trigger: '',
+    nextcloud_notify_calls: false,
     min_response_interval: 0,
     aggregation_window_ms: 0,
     allow_interjection: true,
@@ -513,6 +515,9 @@ function buildConfig(): Record<string, unknown> {
     const tokens = formData.value.nextcloud_watch_tokens
       .split(/[\n,]/).map((x) => x.trim()).filter((x) => x.length > 0);
     cfg.watch_tokens = tokens.length > 0 ? JSON.stringify(tokens) : null;
+    // Call notices are opt-in (#371). The adapter honours only the exact
+    // string "true"; a cleared box sends null, which removes the key on update.
+    cfg.notify_calls = formData.value.nextcloud_notify_calls ? 'true' : null;
     return cfg;
   }
   return cfg;
@@ -643,6 +648,9 @@ function openEdit(item: ChannelInfo): void {
     // as a string (the shape this form writes). Read both, so a list stored
     // through the API shows up here instead of as an empty field.
     formData.value.nextcloud_watch_tokens = watchTokensToText(cfg.watch_tokens);
+    // The adapter honours only the exact string "true" and reads anything
+    // else as off (#371), so the box shows what the adapter will do.
+    formData.value.nextcloud_notify_calls = cfg.notify_calls === 'true';
     formData.value.agent_id = String(cfg.agent_id ?? '');
   }
 
@@ -1241,6 +1249,14 @@ onMounted(async () => {
                 label="Mention Trigger (optional)"
                 hint="String that triggers a response in group chats. Defaults to @username"
                 density="comfortable"
+                class="mb-2"
+              />
+              <v-checkbox
+                v-model="formData.nextcloud_notify_calls"
+                label="Tell the agent when a call starts or ends"
+                hint="Sends the agent a message when a call starts or ends in a watched conversation, with the command to join. Off by default."
+                density="comfortable"
+                persistent-hint
                 class="mb-2"
               />
               <v-alert type="info" variant="tonal" density="compact" class="mb-2">
