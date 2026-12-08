@@ -639,9 +639,11 @@ struct Fixture {
 
     // #369: joinPolicy is the stored policy, or nullptr for a channel that
     // sets no join_policy key, which is the default case. owners, when
-    // given, is the channel's owner_users.
+    // given, is the channel's owner_users. extraConfig, when given, is
+    // merged over the defaults last (optional keys such as the relay).
     explicit Fixture(const char* joinPolicy = "manual",
-                     const std::vector<std::string>& owners = {}) {
+                     const std::vector<std::string>& owners = {},
+                     const Json::Value& extraConfig = Json::Value()) {
         // Both fakes are loopback, which HttpClient refuses by default.
         http.SetAllowPrivateAddresses(true);
         if (!ws.Start() || !ocs.Start()) {
@@ -663,6 +665,10 @@ struct Fixture {
             state.config["owner_users"] = Json::Value(Json::arrayValue);
             for (const auto& owner : owners)
                 state.config["owner_users"].append(owner);
+        }
+        if (extraConfig.isObject()) {
+            for (const auto& key : extraConfig.getMemberNames())
+                state.config[key] = extraConfig[key];
         }
         started = adapter.Start(state, &startError);
     }
@@ -1059,6 +1065,114 @@ void ScenarioDefaultJoinPolicy() {
     }
 }
 
+// A calls config carrying only the relay keys given ("" leaves a key out).
+Json::Value RelayConfig(const std::string& server, const std::string& user,
+                        const std::string& password) {
+    Json::Value v(Json::objectValue);
+    if (!server.empty()) v["turn_server"] = server;
+    if (!user.empty()) v["turn_user"] = user;
+    if (!password.empty()) v["turn_password"] = password;
+    return v;
+}
+
+// A relay needs BOTH long-term credentials. With turn_server set and a
+// credential missing, the join must refuse before any request leaves the
+// seat: libnice's credential hash crashes the whole process on an empty
+// password at the first TURN 401, which is what killed the daemon on
+// every call join after a restart had dropped turn_password (#361).
+void ScenarioRelayNeedsCredentials() {
+    // Nothing listens at port 1 on loopback, and none of these joins gets
+    // as far as a peer connection, so no relay is ever contacted.
+    const std::string kTurn = "127.0.0.1:1";
+    const std::string kTurnUser = "seat-turn";
+    const std::string kTurnPassword = "not-a-real-turn-password";
+    const std::string kGapPass = "turn_server is configured but turn_password is empty";
+    const std::string kGapUser = "turn_server is configured but turn_user is empty";
+    const std::string kGapBoth =
+        "turn_server is configured but turn_user, turn_password are empty";
+    const std::string kWarnTail =
+        " — call joins will be refused until the TURN credentials are staged "
+        "or turn_server is removed";
+
+    struct Case {
+        const char* label;
+        Json::Value config;
+        const std::string* gap;
+    };
+    const Case cases[] = {
+        {"no password", RelayConfig(kTurn, kTurnUser, ""), &kGapPass},
+        {"no user", RelayConfig(kTurn, "", kTurnPassword), &kGapUser},
+        {"neither", RelayConfig(kTurn, "", ""), &kGapBoth},
+    };
+    for (const auto& c : cases) {
+        const std::string who = std::string("relay (") + c.label + ")";
+        std::cout << "\n-- turn_server set, " << c.label
+                  << ": the join is refused before any request leaves the seat\n";
+        LogCapture startLog;
+        Fixture f{"manual", {}, c.config};
+        const std::string startOut = startLog.str();
+        if (!f.started) {
+            check(false, who + ": fixture up — " + f.startError);
+            continue;
+        }
+        const bool warned = Has(startOut, "[WARN] [calls] " + *c.gap + kWarnTail);
+        check(warned, who + ": Start warns that joins will be refused" +
+                          (warned ? std::string() : " — Start logged: " + startOut));
+        const size_t base = f.ocs.Requests().size();
+        const size_t conns = f.ws.Conns().size();
+
+        const JoinOutcome out = RunJoin(f, "roomRelay");
+        check(!out.joined, who + ": call.join reports failure");
+        check(Has(out.error, "call join refused: " + *c.gap) &&
+                  Has(out.error, "The channel's operator needs to stage the TURN "
+                                 "credentials again or remove turn_server."),
+              who + ": the error names the gap and the operator's two ways out — " +
+                  out.error);
+        check(f.ocs.Requests().size() == base,
+              who + ": no request reached the server (got " +
+                  std::to_string(f.ocs.Requests().size() - base) + ")");
+        check(f.ws.Conns().size() == conns,
+              who + ": no signaling connection was opened");
+        const Json::Value st = f.adapter.CallStatus();
+        check(!st["in_call"].asBool(), who + ": CallStatus reports no call");
+        check(Has(out.log, "[ERROR] [calls] Call join refused: " + *c.gap),
+              who + ": error-level log line naming the gap");
+        check(!Has(out.log, kPassword) && !Has(out.log, kSecret) &&
+                  !Has(out.log, kTurnPassword),
+              who + ": no password or cookie value in the log");
+    }
+
+    std::cout << "\n-- turn_server set with both credentials: the join is not refused\n";
+    {
+        LogCapture startLog;
+        Fixture f{"manual", {}, RelayConfig(kTurn, kTurnUser, kTurnPassword)};
+        const std::string startOut = startLog.str();
+        if (!f.started) {
+            check(false, "relay complete: fixture up — " + f.startError);
+            return;
+        }
+        check(!Has(startOut, "turn_server is configured but"),
+              "relay complete: no incomplete-relay warning at Start");
+        f.ocs.callJoinStatus = 200;
+        const size_t connIndex = f.ws.Conns().size();
+
+        const JoinOutcome out = RunJoin(f, "roomRelayOk");
+        check(out.joined, "relay complete: call.join reports success" +
+                              (out.error.empty() ? std::string() : " — " + out.error));
+        check(Has(out.log, "Call joined: roomRelayOk"),
+              "relay complete: the seat is in the call");
+        check(!Has(out.log, "[ERROR]"), "relay complete: no error-level line");
+        check(!Has(out.log, kTurnPassword),
+              "relay complete: the TURN password is not in the log");
+        std::string err;
+        check(f.adapter.LeaveCall(&err),
+              "relay complete: call.leave succeeds" +
+                  (err.empty() ? std::string() : " — " + err));
+        check(WaitForClose(f, connIndex),
+              "relay complete: the leave closed the signaling connection");
+    }
+}
+
 int main() {
     {
         Fixture f;
@@ -1078,6 +1192,9 @@ int main() {
 
     // #369: its own fixtures, started once the first one is gone.
     ScenarioDefaultJoinPolicy();
+
+    // #361: the relay gate, on its own fixtures.
+    ScenarioRelayNeedsCredentials();
 
     if (failures > 0) {
         std::cout << "CALL ADAPTER JOIN TESTS FAILED (" << failures << ")\n";
