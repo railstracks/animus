@@ -55,6 +55,38 @@ CallAdapter::JoinDecision CallAdapter::EvaluateJoinPolicy(
     return JoinDecision::RequireToolCall;
 }
 
+namespace {
+
+// A relay entry is only usable with BOTH long-term credentials, and a
+// missing one is worse than useless: libnice's long-term-credential hash
+// trims each field with an unbounded loop, so a zero-length password
+// walks off the heap and the process dies on SIGSEGV at the first TURN
+// 401 (nettle_md5_compress; libnice 0.1.21 — seen live on every call
+// join after a restart had dropped turn_password, #361).
+//
+// Returns the names of the missing keys, or "" when the relay config is
+// usable (or no relay is configured). Never returns or logs the values.
+std::string MissingRelayCredentials(const Json::Value& config) {
+    if (GetString(config, "turn_server").empty()) return std::string();
+    std::string missing;
+    if (GetString(config, "turn_user").empty()) missing = "turn_user";
+    if (GetString(config, "turn_password").empty()) {
+        if (!missing.empty()) missing += ", ";
+        missing += "turn_password";
+    }
+    return missing;
+}
+
+// The one sentence every surface uses for the gap, e.g.
+// "turn_server is configured but turn_password is empty".
+std::string RelayCredentialGap(const std::string& missing) {
+    const bool plural = missing.find(", ") != std::string::npos;
+    return "turn_server is configured but " + missing +
+           (plural ? " are empty" : " is empty");
+}
+
+}  // namespace
+
 bool CallAdapter::ValidateConfigShape(const Json::Value& config,
                                       std::string* error) {
     if (GetString(config, "nextcloud_url").empty()) {
@@ -103,6 +135,17 @@ bool CallAdapter::Start(const ChannelState& state, std::string* error) {
     m_channelName = state.name;
     m_agentId = GetString(state.config, "agent_id", "");
     m_config = state.config;
+
+    // #361 drops turn_password on restart while turn_server and turn_user
+    // survive. The channel still arms — it must keep signaling and
+    // reporting — but say so now: this line is the operator's first sight
+    // of a seat whose next call join will be refused.
+    const std::string missingRelay = MissingRelayCredentials(m_config);
+    if (!missingRelay.empty()) {
+        ALOG_WARNING("calls", RelayCredentialGap(missingRelay)
+                    << " — call joins will be refused until the TURN "
+                       "credentials are staged or turn_server is removed");
+    }
 
     // Dispatch identity for ChannelDispatch (utterance events).
     m_dispatchRt.channel_name = state.name;
@@ -410,6 +453,25 @@ bool CallAdapter::JoinCall(const std::string& roomToken, std::string* error) {
                 return false;
             }
             authHeader = "Basic " + Base64EncodeStr(user + ":" + pass);
+        }
+        // Before any request leaves the seat: a relay with a missing
+        // credential must never reach the media stack (see
+        // MissingRelayCredentials). The config is fixed at Start, so this
+        // gate covers every peer connection the seat will ever build.
+        const std::string missingRelay = MissingRelayCredentials(m_config);
+        if (!missingRelay.empty()) {
+            ALOG_ERROR("calls", "Call join refused: "
+                        << RelayCredentialGap(missingRelay)
+                        << " — a relay with a missing credential must never "
+                           "reach libnice (an empty password segfaults it at "
+                           "the first TURN 401)");
+            if (error) *error =
+                "call join refused: " + RelayCredentialGap(missingRelay) +
+                ". A relay is never used with a missing credential: an "
+                "empty password would crash the daemon inside libnice at "
+                "its first TURN 401. The channel's operator needs to stage "
+                "the TURN credentials again or remove turn_server.";
+            return false;
         }
     }
     if (roomToken.empty()) {
@@ -802,6 +864,13 @@ void CallAdapter::HandleOffer(const std::string& senderSid,
         if (!stun.empty()) {
             rtcCfg.iceServers.emplace_back(stun);
         }
+        // Invariant: both credentials are non-empty whenever turn_server
+        // is. JoinCall refuses to enter a room otherwise
+        // (MissingRelayCredentials, above), and the frame handler that
+        // leads here is registered by JoinCall alone, so an offer can only
+        // arrive on a config that passed that gate. Keep the gate if
+        // another way into a room is ever added: libnice segfaults on an
+        // empty relay password.
         const std::string turn = GetString(m_config, "turn_server");
         if (!turn.empty()) {
             // turn_server = "host[:port]"; service defaults to 3478
