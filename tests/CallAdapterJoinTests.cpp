@@ -6,8 +6,9 @@
 // against two fakes on 127.0.0.1: a tiny Talk OCS server (signaling
 // settings, room join answering four Set-Cookie lines, call join) and a
 // hand-rolled signaling WebSocket (HTTP upgrade + frame codec, the
-// ConnectionSupervisorTests pattern) that answers hello -> room. The
-// wire is what gets asserted: request order, where the Cookie header is
+// ConnectionSupervisorTests pattern) that answers hello -> room and, when
+// a scenario asks for it, delivers a publisher's offer after it (#361).
+// The wire is what gets asserted: request order, where the Cookie header is
 // and is not, flags, Basic auth, and the teardown after a refused call
 // join.
 //
@@ -131,6 +132,40 @@ public:
 
 private:
     std::ostringstream buf_;
+    std::streambuf* saved_;
+};
+
+// A log capture for lines other threads keep writing while the test
+// reads them (the offer handler runs on the signaling thread): every
+// write and every read takes the same lock.
+class SharedLogCapture : public std::streambuf {
+public:
+    SharedLogCapture() : saved_(std::cerr.rdbuf(this)) {}
+    ~SharedLogCapture() override { std::cerr.rdbuf(saved_); }
+    SharedLogCapture(const SharedLogCapture&) = delete;
+    SharedLogCapture& operator=(const SharedLogCapture&) = delete;
+    std::string str() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return text_;
+    }
+
+protected:
+    std::streamsize xsputn(const char* s, std::streamsize n) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        text_.append(s, static_cast<size_t>(n));
+        return n;
+    }
+    int_type overflow(int_type c) override {
+        if (!traits_type::eq_int_type(c, traits_type::eof())) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            text_ += traits_type::to_char_type(c);
+        }
+        return traits_type::not_eof(c);
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::string text_;
     std::streambuf* saved_;
 };
 
@@ -271,6 +306,13 @@ struct OcsServer {
         std::lock_guard<std::mutex> lock(mutex_);
         return requests_;
     }
+    // #361: what Talk's settings answer lists under `turnservers` — one
+    // entry per relay with the pair minted for that request. Not an
+    // array: the key is left out, as from a Talk that lists no relay.
+    void SetTurnServers(const Json::Value& list) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        turnServers_ = list;
+    }
 
 private:
     void Loop() {
@@ -303,6 +345,10 @@ private:
             data["server"] = "ws://127.0.0.1:" + std::to_string(wsPort.load()) +
                              "/standalone-signaling";
             data["helloAuthParams"]["2.0"]["token"] = kHelloToken;
+            {   // #361: the relays Talk lists, when a test set them
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (turnServers_.isArray()) data["turnservers"] = turnServers_;
+            }
             return OcsBody(200, "ok", data, "OK");
         }
         if (StartsWith(req.path, kRoomPrefix) && EndsWith(req.path, kRoomJoinSuffix)) {
@@ -386,6 +432,7 @@ private:
 
     mutable std::mutex mutex_;
     std::vector<SeenRequest> requests_;
+    Json::Value turnServers_;  // set by SetTurnServers; guarded by mutex_
     std::atomic<bool> running_{false};
     std::atomic<int> listenFd_{-1};
     std::thread thread_;
@@ -402,6 +449,71 @@ std::string Sha1Base64(const std::string& in) {
     SHA1(reinterpret_cast<const unsigned char*>(in.data()), in.size(), digest);
     return animus::kernel::channel_detail::Base64EncodeStr(
         std::string(reinterpret_cast<char*>(digest), 20));
+}
+
+// A publisher whose offer the fake signaling server delivers after the
+// room answer (#361), and the first 8 characters the seat prints of it.
+const std::string kPublisherSid = "speaker-one-session";
+const std::string kPublisherShort = "speaker-";
+// The marker sent after that offer: an offer with no SDP is dropped with
+// one warning line. Frames are handled in order on one thread, so this
+// line in the log says the offer before it has been handled to the end.
+const std::string kMarkerSid = "marker-session";
+const std::string kMarkerLine =
+    "Offer without sdp/sender dropped (sender=marker-s)";
+
+// A `message` as the standalone signaling server delivers it — the shape
+// CallAdapter::HandleSignalFrame reads: the sender's session id, and the
+// data under `message`.
+Json::Value MessageFrame(const std::string& senderSid, const Json::Value& data) {
+    Json::Value frame(Json::objectValue);
+    frame["type"] = "message";
+    frame["message"]["sender"]["sessionid"] = senderSid;
+    frame["message"]["sender"]["user"] = "publisher";
+    frame["message"]["data"] = data;
+    return frame;
+}
+
+// An audio-only offer a browser could have made: one m-line, ICE and
+// DTLS in place. Nothing is sent to the address fields.
+Json::Value OfferData() {
+    const std::string sdp =
+        "v=0\r\n"
+        "o=- 4611731400430051336 2 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "t=0 0\r\n"
+        "a=group:BUNDLE 0\r\n"
+        "a=msid-semantic: WMS\r\n"
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+        "c=IN IP4 0.0.0.0\r\n"
+        "a=rtcp:9 IN IP4 0.0.0.0\r\n"
+        "a=ice-ufrag:pubufrag\r\n"
+        "a=ice-pwd:pubpasswordpubpassword12\r\n"
+        "a=ice-options:trickle\r\n"
+        "a=fingerprint:sha-256 "
+        "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:"
+        "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n"
+        "a=setup:actpass\r\n"
+        "a=mid:0\r\n"
+        "a=sendonly\r\n"
+        "a=rtcp-mux\r\n"
+        "a=rtpmap:111 opus/48000/2\r\n"
+        "a=fmtp:111 minptime=10;useinbandfec=1\r\n"
+        "a=ssrc:1001 cname:publisher\r\n";
+    Json::Value data(Json::objectValue);
+    data["type"] = "offer";
+    data["roomType"] = "video";
+    data["sid"] = "room-session";
+    data["payload"]["type"] = "offer";
+    data["payload"]["sdp"] = sdp;
+    return data;
+}
+
+// The marker: an offer that carries no SDP.
+Json::Value MarkerData() {
+    Json::Value data(Json::objectValue);
+    data["type"] = "offer";
+    return data;
 }
 
 struct SignalingFake {
@@ -437,6 +549,10 @@ struct SignalingFake {
     }
 
     uint16_t Port() const { return port_; }
+
+    // Deliver a publisher's offer right after the room answer, then the
+    // marker frame (see kMarkerLine).
+    void OfferAfterRoom() { offerAfterRoom_ = true; }
 
     std::vector<Conn> Conns() const {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -495,8 +611,10 @@ private:
     }
 
     // Server side of the standalone-signaling handshake: hello -> hello
-    // (session id), room -> room. Anything else is left alone.
-    static void Script(int fd, const std::string& payload, int connNumber) {
+    // (session id), room -> room — and, when asked, a publisher's offer
+    // followed by the marker. Anything else is left alone.
+    static void Script(int fd, const std::string& payload, int connNumber,
+                       bool offerAfterRoom) {
         const Json::Value f = Parse(payload);
         if (!f.isObject() || !f["id"].isString()) return;
         const std::string type = StrAt(f, "type");
@@ -512,6 +630,10 @@ private:
             reply["type"] = "room";
             reply["room"]["roomid"] = f["room"]["roomid"];
             SendFrame(fd, ToJson(reply));
+            if (offerAfterRoom) {
+                SendFrame(fd, ToJson(MessageFrame(kPublisherSid, OfferData())));
+                SendFrame(fd, ToJson(MessageFrame(kMarkerSid, MarkerData())));
+            }
         }
     }
 
@@ -597,7 +719,8 @@ private:
                         std::lock_guard<std::mutex> lock(mutex_);
                         conns_[index].texts.push_back(payload);
                     }
-                    Script(fd, payload, static_cast<int>(index));
+                    Script(fd, payload, static_cast<int>(index),
+                           offerAfterRoom_.load());
                 }
             }
             if (closed) break;
@@ -619,6 +742,7 @@ private:
     std::thread acceptThread_;
     std::thread clientThread_;
     uint16_t port_{0};
+    std::atomic<bool> offerAfterRoom_{false};
 };
 
 // ---------------------------------------------------------------------------
@@ -640,7 +764,9 @@ struct Fixture {
     // #369: joinPolicy is the stored policy, or nullptr for a channel that
     // sets no join_policy key, which is the default case. owners, when
     // given, is the channel's owner_users. extraConfig, when given, is
-    // merged over the defaults last (optional keys such as the relay).
+    // merged over the defaults last (optional keys such as the relay). A
+    // string value may name the fake with "{base}": the internal lane
+    // names its signaling server itself.
     explicit Fixture(const char* joinPolicy = "manual",
                      const std::vector<std::string>& owners = {},
                      const Json::Value& extraConfig = Json::Value()) {
@@ -667,8 +793,16 @@ struct Fixture {
                 state.config["owner_users"].append(owner);
         }
         if (extraConfig.isObject()) {
-            for (const auto& key : extraConfig.getMemberNames())
+            for (const auto& key : extraConfig.getMemberNames()) {
                 state.config[key] = extraConfig[key];
+                if (extraConfig[key].isString()) {
+                    std::string value = extraConfig[key].asString();
+                    size_t at;
+                    while ((at = value.find("{base}")) != std::string::npos)
+                        value.replace(at, 6, baseUrl);
+                    state.config[key] = value;
+                }
+            }
         }
         started = adapter.Start(state, &startError);
     }
@@ -1075,101 +1209,433 @@ Json::Value RelayConfig(const std::string& server, const std::string& user,
     return v;
 }
 
-// A relay needs BOTH long-term credentials. With turn_server set and a
-// credential missing, the join must refuse before any request leaves the
-// seat: libnice's credential hash crashes the whole process on an empty
-// password at the first TURN 401, which is what killed the daemon on
-// every call join after a restart had dropped turn_password (#361).
-void ScenarioRelayNeedsCredentials() {
-    // Nothing listens at port 1 on loopback, and none of these joins gets
-    // as far as a peer connection, so no relay is ever contacted.
+// One entry of Talk's turnservers list, as Talk sends it (#361): the
+// relay's URLs and the pair minted for that request.
+Json::Value TurnEntry(const std::vector<std::string>& urls,
+                      const std::string& user,
+                      const std::string& credential) {
+    Json::Value entry(Json::objectValue);
+    entry["urls"] = Json::Value(Json::arrayValue);
+    for (const auto& url : urls) entry["urls"].append(url);
+    entry["username"] = user;
+    entry["credential"] = credential;
+    return entry;
+}
+
+// The relay pair for a call (#361). A pair staged by hand in the config
+// has two ways to die — it expires a day after it was minted, and a
+// restart drops turn_password — and an empty password is what killed the
+// daemon on every join: libnice's credential hash faults on it at the
+// first TURN 401. Talk is the relay's doorman: every signaling/settings
+// answer carries a fresh pair in `turnservers`, and the seat already
+// fetches that answer for its hello token. So the pair is read there,
+// once per join, and kept for the call only — never in the config, never
+// in a log line. The config pair stays as the fallback: a relay Talk
+// does not list, and the internal lane, which has no settings answer.
+void ScenarioRelayPairPerJoin() {
+    // Nothing listens at port 1 on loopback, and no join here reaches a
+    // peer connection (the fake signaling server sends no offer), so no
+    // relay is ever contacted.
     const std::string kTurn = "127.0.0.1:1";
     const std::string kTurnUser = "seat-turn";
     const std::string kTurnPassword = "not-a-real-turn-password";
-    const std::string kGapPass = "turn_server is configured but turn_password is empty";
-    const std::string kGapUser = "turn_server is configured but turn_user is empty";
+    // The pair Talk minted for a request; the username is Talk's
+    // composite "<expiry>:<session>". Both carry the log marker.
+    const std::string kMintedUser = "1900000000:SECRETminteduser";
+    const std::string kMintedPassword = "SECRETmintedpassword";
+    const std::string kListed = "turn:" + kTurn + "?transport=udp";
+    // Talk's turnservers list with one relay in it.
+    const auto talkLists = [&](const std::string& url) {
+        Json::Value list(Json::arrayValue);
+        list.append(TurnEntry({url}, kMintedUser, kMintedPassword));
+        return list;
+    };
+    const std::string kFromTalk =
+        "Relay credentials for this call: minted by Talk";
+    const std::string kFromConfig =
+        "Relay credentials for this call: from the channel config";
+    const std::string kGapPass =
+        "turn_server is configured but turn_password is empty";
+    const std::string kGapUser =
+        "turn_server is configured but turn_user is empty";
     const std::string kGapBoth =
         "turn_server is configured but turn_user, turn_password are empty";
+    const std::string kNoPairFromTalk =
+        ", and Talk's settings carry no relay credentials for this server";
+    const std::string kWaysOut =
+        "Stage both turn_user and turn_password again, name a relay that "
+        "Talk lists, or remove turn_server.";
+
+    // A join that must go through and say where its relay pair came from:
+    // `sourceLine` is in the log and `otherLine` is not, no pair is in the
+    // log, and the leave closes the connection.
+    const auto joinsWithPair = [&](Fixture& f, const std::string& room,
+                                   const std::string& sourceLine,
+                                   const std::string& otherLine,
+                                   const std::string& label) {
+        f.ocs.callJoinStatus = 200;
+        const size_t connIndex = f.ws.Conns().size();
+        const JoinOutcome out = RunJoin(f, room);
+        check(out.joined, label + ": call.join reports success" +
+                              (out.error.empty() ? std::string()
+                                                 : " — " + out.error));
+        check(Has(out.log, sourceLine) && !Has(out.log, otherLine),
+              label + ": the log says where the pair came from — " + sourceLine);
+        check(Has(out.log, "Call joined: " + room),
+              label + ": the seat is in the call");
+        check(!Has(out.log, "[ERROR]"), label + ": no error-level line");
+        check(!Has(out.log, kSecret) && !Has(out.log, kTurnPassword) &&
+                  !Has(out.log, kMintedPassword) && !Has(out.log, kPassword),
+              label + ": neither pair, nor any cookie value, is in the log");
+        std::string err;
+        check(f.adapter.LeaveCall(&err),
+              label + ": call.leave succeeds" +
+                  (err.empty() ? std::string() : " — " + err));
+        check(WaitForClose(f, connIndex),
+              label + ": the leave closed the signaling connection");
+    };
+
+    // A join that must be refused: no usable pair for the relay. The
+    // settings answer was read — that is one request — and nothing else
+    // left the seat: no room join, so no session is left behind.
+    const auto refusesJoin = [&](Fixture& f, const std::string& label,
+                                 const std::string& situation) {
+        const size_t base = f.ocs.Requests().size();
+        const size_t conns = f.ws.Conns().size();
+        const int roomJoins = f.ocs.roomJoins.load();
+        const JoinOutcome out = RunJoin(f, "roomNoPair");
+        check(!out.joined, label + ": call.join reports failure");
+        check(Has(out.error, "call join refused: " + situation) &&
+                  Has(out.error, kWaysOut),
+              label + ": the error names the situation and the operator's "
+                      "ways out — " + out.error);
+        const auto reqs = Since(f, base);
+        std::string saw;
+        for (const auto& r : reqs) saw += " " + r.method + " " + r.path + ";";
+        check(reqs.size() == 1 && reqs[0].method == "GET" &&
+                  reqs[0].path == kSettingsPath,
+              label + ": only the settings request reached the server (got " +
+                  std::to_string(reqs.size()) + ":" + saw + ")");
+        check(f.ocs.roomJoins.load() == roomJoins,
+              label + ": no room join, so no session is left behind");
+        check(f.ws.Conns().size() == conns,
+              label + ": no signaling connection was opened");
+        check(!f.adapter.CallStatus()["in_call"].asBool(),
+              label + ": CallStatus reports no call");
+        check(Has(out.log, "[ERROR] [calls] Call join refused: " + situation),
+              label + ": error-level log line naming the situation");
+        check(!Has(out.log, kPassword) && !Has(out.log, kSecret) &&
+                  !Has(out.log, kTurnPassword) && !Has(out.error, kSecret),
+              label + ": no password or cookie value in the log or the error");
+    };
+
+    std::cout << "\n-- turn_server set and no pair left in the config (a restart "
+                 "dropped it): the join takes the pair Talk minted\n";
+    {
+        LogCapture startLog;
+        Fixture f{"manual", {}, RelayConfig(kTurn, "", "")};
+        const std::string startOut = startLog.str();
+        if (!f.started) {
+            check(false, "minted: fixture up — " + f.startError);
+            return;
+        }
+        // The lane takes its pair from Talk: an incomplete config pair is
+        // nothing to warn about at Start.
+        check(!Has(startOut, "turn_server is configured but"),
+              "minted: Start raises no relay warning on the public lane" +
+                  (Has(startOut, "turn_server is configured but")
+                       ? " — Start logged: " + startOut
+                       : std::string()));
+        f.ocs.SetTurnServers(talkLists(kListed));
+        joinsWithPair(f, "roomMinted", kFromTalk, kFromConfig, "minted");
+    }
+
+    std::cout << "\n-- turn_server set and an older pair still in the config: "
+                 "Talk's pair wins (it is the fresh one)\n";
+    {
+        Fixture f{"manual", {}, RelayConfig(kTurn, kTurnUser, kTurnPassword)};
+        if (!f.started) {
+            check(false, "both pairs: fixture up — " + f.startError);
+            return;
+        }
+        f.ocs.SetTurnServers(talkLists(kListed));
+        joinsWithPair(f, "roomBoth", kFromTalk, kFromConfig, "both pairs");
+    }
+
+    std::cout << "\n-- Talk lists no relay and the config pair is complete: the "
+                 "config pair is used\n";
+    {
+        Fixture f{"manual", {}, RelayConfig(kTurn, kTurnUser, kTurnPassword)};
+        if (!f.started) {
+            check(false, "config pair: fixture up — " + f.startError);
+            return;
+        }
+        joinsWithPair(f, "roomConfigPair", kFromConfig, kFromTalk,
+                      "config pair");
+    }
+
+    std::cout << "\n-- Talk names the relay under another name for the same "
+                 "machine: still Talk's pair\n";
+    {
+        // Two names of this machine on any Linux; the selection resolves
+        // both to see that they share an address.
+        Fixture f{"manual", {}, RelayConfig("localhost:1", "", "")};
+        if (!f.started) {
+            check(false, "other name: fixture up — " + f.startError);
+            return;
+        }
+        f.ocs.SetTurnServers(talkLists("turn:127.0.0.1:3478?transport=udp"));
+        joinsWithPair(f, "roomOtherName", kFromTalk, kFromConfig, "other name");
+    }
+
+    std::cout << "\n-- no relay configured: what Talk lists changes nothing\n";
+    {
+        Fixture f;
+        if (!f.started) {
+            check(false, "no relay: fixture up — " + f.startError);
+            return;
+        }
+        f.ocs.SetTurnServers(talkLists(kListed));
+        f.ocs.callJoinStatus = 200;
+        const size_t connIndex = f.ws.Conns().size();
+        const JoinOutcome out = RunJoin(f, "roomNoRelay");
+        check(out.joined, "no relay: call.join reports success" +
+                              (out.error.empty() ? std::string()
+                                                 : " — " + out.error));
+        check(!Has(out.log, kFromTalk) && !Has(out.log, kFromConfig) &&
+                  !Has(out.log, "[ERROR]"),
+              "no relay: no relay line and no error — the seat uses no relay "
+              "it was not configured for");
+        check(!Has(out.log, kSecret) && !Has(out.log, kMintedPassword),
+              "no relay: no cookie value or minted pair in the log");
+        std::string err;
+        check(f.adapter.LeaveCall(&err),
+              "no relay: call.leave succeeds" +
+                  (err.empty() ? std::string() : " — " + err));
+        check(WaitForClose(f, connIndex),
+              "no relay: the leave closed the signaling connection");
+    }
+
+    std::cout << "\n-- Talk lists no relay and the config pair is incomplete: "
+                 "the join is refused after the settings answer, before the "
+                 "room join\n";
+    {
+        struct Case {
+            const char* label;
+            Json::Value config;
+            const std::string* gap;
+        };
+        const Case cases[] = {
+            {"no password", RelayConfig(kTurn, kTurnUser, ""), &kGapPass},
+            {"no user", RelayConfig(kTurn, "", kTurnPassword), &kGapUser},
+            {"neither", RelayConfig(kTurn, "", ""), &kGapBoth},
+        };
+        for (const auto& c : cases) {
+            const std::string label(c.label);
+            Fixture f{"manual", {}, c.config};
+            if (!f.started) {
+                check(false, label + ": fixture up — " + f.startError);
+                return;
+            }
+            refusesJoin(f, label, *c.gap);
+        }
+    }
+
+    std::cout << "\n-- Talk lists a relay that is not the configured one: its "
+                 "pair is not borrowed\n";
+    {
+        Fixture f{"manual", {}, RelayConfig(kTurn, kTurnUser, "")};
+        if (!f.started) {
+            check(false, "other relay: fixture up — " + f.startError);
+            return;
+        }
+        f.ocs.SetTurnServers(talkLists("turn:127.0.0.2:3478?transport=udp"));
+        refusesJoin(f, "other relay", kGapPass + kNoPairFromTalk);
+    }
+
+    std::cout << "\n-- Talk lists the configured relay with an empty credential: "
+                 "that entry is not usable\n";
+    {
+        Fixture f{"manual", {}, RelayConfig(kTurn, "", "")};
+        if (!f.started) {
+            check(false, "half from Talk: fixture up — " + f.startError);
+            return;
+        }
+        Json::Value list(Json::arrayValue);
+        list.append(TurnEntry({kListed}, kMintedUser, ""));
+        f.ocs.SetTurnServers(list);
+        refusesJoin(f, "half from Talk", kGapBoth + kNoPairFromTalk);
+    }
+
+    // The internal lane hellos straight at the signaling server (HMAC, no
+    // settings answer): its pair is the config's. Start says when that is
+    // incomplete, and the join is refused before any request leaves the
+    // seat — the gate of PR #376, kept for this lane. The fixture's fake
+    // stands in for the signaling server: a join that gets past the gate
+    // lands on it and fails the WebSocket handshake there.
+    const auto internalConfig = [&](const std::string& user,
+                                    const std::string& password) {
+        Json::Value v = RelayConfig(kTurn, user, password);
+        v["auth_mode"] = "internal";
+        v["server_url"] = "{base}/standalone-signaling";
+        v["backend_url"] = "{base}";
+        v["internal_secret"] = "not-a-real-internal-secret";
+        return v;
+    };
     const std::string kWarnTail =
         " — call joins will be refused until the TURN credentials are staged "
         "or turn_server is removed";
 
-    struct Case {
-        const char* label;
-        Json::Value config;
-        const std::string* gap;
-    };
-    const Case cases[] = {
-        {"no password", RelayConfig(kTurn, kTurnUser, ""), &kGapPass},
-        {"no user", RelayConfig(kTurn, "", kTurnPassword), &kGapUser},
-        {"neither", RelayConfig(kTurn, "", ""), &kGapBoth},
-    };
-    for (const auto& c : cases) {
-        const std::string who = std::string("relay (") + c.label + ")";
-        std::cout << "\n-- turn_server set, " << c.label
-                  << ": the join is refused before any request leaves the seat\n";
-        LogCapture startLog;
-        Fixture f{"manual", {}, c.config};
-        const std::string startOut = startLog.str();
-        if (!f.started) {
-            check(false, who + ": fixture up — " + f.startError);
-            continue;
-        }
-        const bool warned = Has(startOut, "[WARN] [calls] " + *c.gap + kWarnTail);
-        check(warned, who + ": Start warns that joins will be refused" +
-                          (warned ? std::string() : " — Start logged: " + startOut));
-        const size_t base = f.ocs.Requests().size();
-        const size_t conns = f.ws.Conns().size();
-
-        const JoinOutcome out = RunJoin(f, "roomRelay");
-        check(!out.joined, who + ": call.join reports failure");
-        check(Has(out.error, "call join refused: " + *c.gap) &&
-                  Has(out.error, "The channel's operator needs to stage the TURN "
-                                 "credentials again or remove turn_server."),
-              who + ": the error names the gap and the operator's two ways out — " +
-                  out.error);
-        check(f.ocs.Requests().size() == base,
-              who + ": no request reached the server (got " +
-                  std::to_string(f.ocs.Requests().size() - base) + ")");
-        check(f.ws.Conns().size() == conns,
-              who + ": no signaling connection was opened");
-        const Json::Value st = f.adapter.CallStatus();
-        check(!st["in_call"].asBool(), who + ": CallStatus reports no call");
-        check(Has(out.log, "[ERROR] [calls] Call join refused: " + *c.gap),
-              who + ": error-level log line naming the gap");
-        check(!Has(out.log, kPassword) && !Has(out.log, kSecret) &&
-                  !Has(out.log, kTurnPassword),
-              who + ": no password or cookie value in the log");
-    }
-
-    std::cout << "\n-- turn_server set with both credentials: the join is not refused\n";
+    std::cout << "\n-- internal lane, config pair incomplete: Start warns, and "
+                 "the join is refused before any request leaves the seat\n";
     {
         LogCapture startLog;
-        Fixture f{"manual", {}, RelayConfig(kTurn, kTurnUser, kTurnPassword)};
+        Fixture f{"manual", {}, internalConfig(kTurnUser, "")};
         const std::string startOut = startLog.str();
         if (!f.started) {
-            check(false, "relay complete: fixture up — " + f.startError);
+            check(false, "internal: fixture up — " + f.startError);
+            return;
+        }
+        const bool warned = Has(startOut, "[WARN] [calls] " + kGapPass + kWarnTail);
+        check(warned, "internal: Start warns that joins will be refused" +
+                          (warned ? std::string() : " — Start logged: " + startOut));
+        const size_t base = f.ocs.Requests().size();
+        const JoinOutcome out = RunJoin(f, "roomInternal");
+        check(!out.joined, "internal: call.join reports failure");
+        check(Has(out.error, "call join refused: " + kGapPass) &&
+                  Has(out.error, "The channel's operator needs to stage the TURN "
+                                 "credentials again or remove turn_server."),
+              "internal: the error names the gap and the operator's two ways "
+                      "out — " + out.error);
+        check(f.ocs.Requests().size() == base,
+              "internal: no request left the seat (got " +
+                  std::to_string(f.ocs.Requests().size() - base) + ")");
+        check(!f.adapter.CallStatus()["in_call"].asBool(),
+              "internal: CallStatus reports no call");
+        check(Has(out.log, "[ERROR] [calls] Call join refused: " + kGapPass),
+              "internal: error-level log line naming the gap");
+        check(!Has(out.log, kPassword) && !Has(out.log, kSecret) &&
+                  !Has(out.log, kTurnPassword),
+              "internal: no password or cookie value in the log");
+    }
+
+    std::cout << "\n-- internal lane, config pair complete: no warning, and the "
+                 "join takes the config pair past the gate\n";
+    {
+        LogCapture startLog;
+        Fixture f{"manual", {}, internalConfig(kTurnUser, kTurnPassword)};
+        const std::string startOut = startLog.str();
+        if (!f.started) {
+            check(false, "internal ok: fixture up — " + f.startError);
             return;
         }
         check(!Has(startOut, "turn_server is configured but"),
-              "relay complete: no incomplete-relay warning at Start");
-        f.ocs.callJoinStatus = 200;
-        const size_t connIndex = f.ws.Conns().size();
+              "internal ok: no incomplete-relay warning at Start");
+        const size_t base = f.ocs.Requests().size();
+        const JoinOutcome out = RunJoin(f, "roomInternalOk");
+        check(Has(out.log, kFromConfig) && !Has(out.log, kFromTalk),
+              "internal ok: the log says the pair is the config's");
+        check(f.ocs.Requests().size() > base,
+              "internal ok: a request reached the signaling server, so the "
+              "gate let the join through (got " +
+                  std::to_string(f.ocs.Requests().size() - base) + ")");
+        check(!out.joined && Has(out.error, "signaling join failed"),
+              "internal ok: what stops the join is the handshake against the "
+              "fake, not the relay — " + out.error);
+        check(!Has(out.log, kTurnPassword) && !Has(out.log, kPassword) &&
+                  !Has(out.log, kSecret),
+              "internal ok: no password in the log");
+        check(!f.adapter.CallStatus()["in_call"].asBool(),
+              "internal ok: the failed join left no call behind");
+    }
+}
 
-        const JoinOutcome out = RunJoin(f, "roomRelayOk");
-        check(out.joined, "relay complete: call.join reports success" +
-                              (out.error.empty() ? std::string() : " — " + out.error));
-        check(Has(out.log, "Call joined: roomRelayOk"),
-              "relay complete: the seat is in the call");
-        check(!Has(out.log, "[ERROR]"), "relay complete: no error-level line");
-        check(!Has(out.log, kTurnPassword),
-              "relay complete: the TURN password is not in the log");
+// The pair a join selected is the pair the media stack is handed
+// (#361). The fake signaling server answers the room join and then
+// delivers a publisher's offer, so the offer handler runs for real on
+// the signaling thread: it builds the peer connection from the pair the
+// call holds and logs where that pair came from — never the pair. The
+// marker frame follows the offer; its own log line says the offer
+// handler has returned, so the leave cannot overtake it. What libnice
+// then does with the pair needs a relay on the wire: one real call.
+void ScenarioRelayPairReachesSubscription() {
+    // Nothing listens at port 1 on loopback: the relay entries are built
+    // and every attempt to reach them is refused at once.
+    const std::string kTurn = "127.0.0.1:1";
+    const std::string kTurnUser = "seat-turn";
+    const std::string kTurnPassword = "not-a-real-turn-password";
+    // Talk's pair for the request; both halves carry the log marker.
+    const std::string kMintedUser = "1900000000:SECRETminteduser";
+    const std::string kMintedPassword = "SECRETmintedpassword";
+    const std::string kSubscription =
+        "Subscription to " + kPublisherShort +
+        ": relay over UDP and TCP, credentials ";
+    const std::string kFromTalk = "minted by Talk for this call";
+    const std::string kFromConfig = "from the channel config";
+    const std::string kWithoutRelay = "built WITHOUT the relay";
+
+    struct Case {
+        const char* label;
+        Json::Value config;          // the channel's relay keys
+        bool talkLists;              // Talk's answer names the relay
+        const std::string* source;   // what the subscription line says
+    };
+    const Case cases[] = {
+        {"minted pair", RelayConfig(kTurn, "", ""), true, &kFromTalk},
+        {"both pairs", RelayConfig(kTurn, kTurnUser, kTurnPassword), true,
+         &kFromTalk},
+        {"config pair", RelayConfig(kTurn, kTurnUser, kTurnPassword), false,
+         &kFromConfig},
+    };
+    for (const auto& c : cases) {
+        const std::string label(c.label);
+        Fixture f{"manual", {}, c.config};
+        if (!f.started) {
+            check(false, label + ": fixture up — " + f.startError);
+            return;
+        }
+        if (c.talkLists) {
+            Json::Value list(Json::arrayValue);
+            list.append(TurnEntry({"turn:" + kTurn + "?transport=udp"},
+                                  kMintedUser, kMintedPassword));
+            f.ocs.SetTurnServers(list);
+        }
+        f.ocs.callJoinStatus = 200;
+        f.ws.OfferAfterRoom();
+        const size_t connIndex = f.ws.Conns().size();
+        std::string log;
+        std::string error;
+        bool joined = false;
+        bool handled = false;
+        {
+            // The offer is handled on the signaling thread, so its lines
+            // arrive after JoinCall returns: a capture that can be read
+            // while it is written to.
+            SharedLogCapture capture;
+            joined = f.adapter.JoinCall("roomOffer", &error);
+            handled = WaitUntil([&] { return Has(capture.str(), kMarkerLine); });
+            log = capture.str();
+        }
+        check(joined, label + ": call.join reports success" +
+                              (error.empty() ? std::string() : " — " + error));
+        check(handled, label + ": the offer was handled while the call lasted" +
+                             (handled ? std::string() : " — log: " + log));
+        check(Has(log, kSubscription + *c.source),
+              label + ": the subscription is built with the call's pair — " +
+                  kSubscription + *c.source);
+        check(!Has(log, kSubscription +
+                        (c.source == &kFromTalk ? kFromConfig : kFromTalk)) &&
+                  !Has(log, kWithoutRelay) && !Has(log, "[ERROR]"),
+              label + ": no other pair, and no error-level line");
+        check(!Has(log, kSecret) && !Has(log, kTurnPassword) &&
+                  !Has(log, kPassword),
+              label + ": neither pair, nor any cookie value, is in the log");
         std::string err;
         check(f.adapter.LeaveCall(&err),
-              "relay complete: call.leave succeeds" +
+              label + ": call.leave succeeds" +
                   (err.empty() ? std::string() : " — " + err));
         check(WaitForClose(f, connIndex),
-              "relay complete: the leave closed the signaling connection");
+              label + ": the leave closed the signaling connection");
     }
 }
 
@@ -1193,8 +1659,10 @@ int main() {
     // #369: its own fixtures, started once the first one is gone.
     ScenarioDefaultJoinPolicy();
 
-    // #361: the relay gate, on its own fixtures.
-    ScenarioRelayNeedsCredentials();
+    // #361: the relay pair per join, on its own fixtures.
+    ScenarioRelayPairPerJoin();
+    // #361: the pair the offer handler hands the media stack.
+    ScenarioRelayPairReachesSubscription();
 
     if (failures > 0) {
         std::cout << "CALL ADAPTER JOIN TESTS FAILED (" << failures << ")\n";

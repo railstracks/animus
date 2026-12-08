@@ -34,7 +34,13 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <utility>
 #include <vector>
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 namespace animus::kernel {
 
@@ -83,6 +89,71 @@ std::string RelayCredentialGap(const std::string& missing) {
     const bool plural = missing.find(", ") != std::string::npos;
     return "turn_server is configured but " + missing +
            (plural ? " are empty" : " is empty");
+}
+
+// A join that found no usable pair for its relay: said once at error
+// level, and returned as the join's error. `situation` names the gap as
+// the lane saw it, `waysOut` what the channel's operator can do about it.
+std::string RefuseRelayJoin(const std::string& situation,
+                            const std::string& waysOut) {
+    ALOG_ERROR("calls", "Call join refused: "
+                << situation << " — a relay with a missing credential "
+                   "must never reach libnice (an empty password segfaults "
+                   "it at the first TURN 401)");
+    return "call join refused: " + situation +
+           ". A relay is never used with a missing credential: an empty "
+           "password would crash the daemon inside libnice at its first "
+           "TURN 401. " + waysOut;
+}
+
+// Says where a call's relay pair came from — never the pair itself.
+void LogRelaySource(const calls::RelayCredentials& relay) {
+    if (relay.source == calls::RelayCredentialSource::Talk) {
+        ALOG_INFO("calls", "Relay credentials for this call: minted by Talk");
+    } else if (relay.source == calls::RelayCredentialSource::Config) {
+        ALOG_INFO("calls", "Relay credentials for this call: from the "
+                  "channel config");
+    }
+}
+
+// turn_server is "host[:port]"; the service defaults to 3478 (eturnal's
+// published TURN port in this deployment).
+std::pair<std::string, std::string> RelayHostAndService(
+    const std::string& turnServer) {
+    const auto colon = turnServer.find(':');
+    if (colon == std::string::npos) return {turnServer, "3478"};
+    return {turnServer.substr(0, colon), turnServer.substr(colon + 1)};
+}
+
+// The system resolver behind calls::AddressResolver: one text form per
+// address the host resolves to. False when it does not resolve.
+bool ResolveAddresses(const std::string& host, std::vector<std::string>* out) {
+    out->clear();
+    struct addrinfo hints {};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    struct addrinfo* result = nullptr;
+    if (::getaddrinfo(host.c_str(), nullptr, &hints, &result) != 0) {
+        return false;
+    }
+    for (struct addrinfo* ai = result; ai != nullptr; ai = ai->ai_next) {
+        char text[INET6_ADDRSTRLEN] = {};
+        const void* address = nullptr;
+        if (ai->ai_family == AF_INET) {
+            address =
+                &reinterpret_cast<struct sockaddr_in*>(ai->ai_addr)->sin_addr;
+        } else if (ai->ai_family == AF_INET6) {
+            address = &reinterpret_cast<struct sockaddr_in6*>(ai->ai_addr)
+                           ->sin6_addr;
+        } else {
+            continue;
+        }
+        if (::inet_ntop(ai->ai_family, address, text, sizeof(text))) {
+            out->push_back(text);
+        }
+    }
+    ::freeaddrinfo(result);
+    return !out->empty();
 }
 
 }  // namespace
@@ -137,14 +208,19 @@ bool CallAdapter::Start(const ChannelState& state, std::string* error) {
     m_config = state.config;
 
     // #361 drops turn_password on restart while turn_server and turn_user
-    // survive. The channel still arms — it must keep signaling and
-    // reporting — but say so now: this line is the operator's first sight
-    // of a seat whose next call join will be refused.
-    const std::string missingRelay = MissingRelayCredentials(m_config);
-    if (!missingRelay.empty()) {
-        ALOG_WARNING("calls", RelayCredentialGap(missingRelay)
-                    << " — call joins will be refused until the TURN "
-                       "credentials are staged or turn_server is removed");
+    // survive. The public lane takes its relay pair from Talk's settings
+    // answer on every join (JoinCall), so an incomplete pair in the config
+    // costs nothing there. The internal lane has no such answer: its joins
+    // stay refused until the pair is staged or turn_server is removed, and
+    // this line is the operator's first sight of that. The channel still
+    // arms either way — it must keep signaling and reporting.
+    if (GetString(m_config, "auth_mode") == "internal") {
+        const std::string missingRelay = MissingRelayCredentials(m_config);
+        if (!missingRelay.empty()) {
+            ALOG_WARNING("calls", RelayCredentialGap(missingRelay)
+                        << " — call joins will be refused until the TURN "
+                           "credentials are staged or turn_server is removed");
+        }
     }
 
     // Dispatch identity for ChannelDispatch (utterance events).
@@ -409,6 +485,10 @@ struct CallAdapter::MediaState {
     };
     std::map<std::string, Publisher> pubs; // by signaling session id
     std::string stt_url;
+    // #361: the relay pair this call's peer connections are built with —
+    // minted by Talk for this join, else the config pair. It lives here,
+    // for the call only: never in the config, never in a log line.
+    calls::RelayCredentials relay;
 };
 
 bool CallAdapter::JoinCall(const std::string& roomToken, std::string* error) {
@@ -432,6 +512,21 @@ bool CallAdapter::JoinCall(const std::string& roomToken, std::string* error) {
     // created and its cookies carry (#360).
     const bool internalMode =
         GetString(m_config, "auth_mode") == "internal";
+    // The relay pair this call's peer connections are built with (#361).
+    // Held for the call by the media state — never written to the config,
+    // never logged. Each lane takes it where its data lives: the internal
+    // lane from the config (before any request leaves the seat), the
+    // public lane from Talk's settings answer (right after it arrives).
+    calls::RelayCredentials relay;
+    // What is wrong when a lane found no pair: the config keys that are
+    // missing, or — pair complete, still nothing — a turn_server with no
+    // host in front of its port.
+    const auto relayGap = [&] {
+        const std::string missing = MissingRelayCredentials(m_config);
+        return missing.empty()
+                   ? std::string("turn_server names no host")
+                   : RelayCredentialGap(missing);
+    };
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_client) {
@@ -454,24 +549,28 @@ bool CallAdapter::JoinCall(const std::string& roomToken, std::string* error) {
             }
             authHeader = "Basic " + Base64EncodeStr(user + ":" + pass);
         }
-        // Before any request leaves the seat: a relay with a missing
-        // credential must never reach the media stack (see
-        // MissingRelayCredentials). The config is fixed at Start, so this
-        // gate covers every peer connection the seat will ever build.
-        const std::string missingRelay = MissingRelayCredentials(m_config);
-        if (!missingRelay.empty()) {
-            ALOG_ERROR("calls", "Call join refused: "
-                        << RelayCredentialGap(missingRelay)
-                        << " — a relay with a missing credential must never "
-                           "reach libnice (an empty password segfaults it at "
-                           "the first TURN 401)");
-            if (error) *error =
-                "call join refused: " + RelayCredentialGap(missingRelay) +
-                ". A relay is never used with a missing credential: an "
-                "empty password would crash the daemon inside libnice at "
-                "its first TURN 401. The channel's operator needs to stage "
-                "the TURN credentials again or remove turn_server.";
-            return false;
+        // A relay with a missing credential must never reach the media
+        // stack (see MissingRelayCredentials). The internal lane has no
+        // settings answer to take a pair from, so its pair is the config's
+        // and must be complete before any request leaves the seat. The
+        // public lane is gated right after its settings answer, below.
+        if (internalMode) {
+            const std::string turnServer = GetString(m_config, "turn_server");
+            if (!turnServer.empty()) {
+                relay = calls::SelectRelayCredentials(
+                    RelayHostAndService(turnServer).first,
+                    GetString(m_config, "turn_user"),
+                    GetString(m_config, "turn_password"), Json::Value(),
+                    nullptr);
+                if (relay.source == calls::RelayCredentialSource::None) {
+                    if (error) *error = RefuseRelayJoin(
+                        relayGap(),
+                        "The channel's operator needs to stage the TURN "
+                        "credentials again or remove turn_server.");
+                    return false;
+                }
+                LogRelaySource(relay);
+            }
         }
     }
     if (roomToken.empty()) {
@@ -512,6 +611,30 @@ bool CallAdapter::JoinCall(const std::string& roomToken, std::string* error) {
             if (error) *error =
                 "no hello-v2 token or signaling server in settings";
             return false;
+        }
+
+        // The relay pair for this call: Talk minted one in this very
+        // answer (calls::SelectRelayCredentials); the config pair stands
+        // in when Talk lists no relay of its own. Nothing usable for the
+        // configured relay stops the join here, before the room join
+        // leaves a session behind — an incomplete pair must never reach
+        // libnice.
+        const std::string turnServer = GetString(m_config, "turn_server");
+        if (!turnServer.empty()) {
+            relay = calls::SelectRelayCredentials(
+                RelayHostAndService(turnServer).first,
+                GetString(m_config, "turn_user"),
+                GetString(m_config, "turn_password"), settings,
+                ResolveAddresses);
+            if (relay.source == calls::RelayCredentialSource::None) {
+                if (error) *error = RefuseRelayJoin(
+                    relayGap() + ", and Talk's settings carry no relay "
+                                  "credentials for this server",
+                    "Stage both turn_user and turn_password again, name a "
+                    "relay that Talk lists, or remove turn_server.");
+                return false;
+            }
+            LogRelaySource(relay);
         }
 
         // 2) REST room join → Talk room session (the signaling join pins
@@ -618,6 +741,12 @@ bool CallAdapter::JoinCall(const std::string& roomToken, std::string* error) {
             if (error) *error = "already in a call";
             return false;
         }
+        // The call's media state exists before the client can deliver a
+        // frame, carrying the relay pair from the start: the offer
+        // handler may run as soon as the client starts.
+        if (!m_media) m_media = std::make_shared<MediaState>();
+        m_media->relay = relay;
+        m_media->stt_url = GetString(m_config, "stt_url");
         m_client = std::move(client);
         m_activeRoom = roomToken;
     }
@@ -685,11 +814,6 @@ bool CallAdapter::JoinCall(const std::string& roomToken, std::string* error) {
         }
         ALOG_INFO("calls", "Call entered via REST joinCall (flags=3, "
                   << cookieCount << " cookies)");
-    }
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (!m_media) m_media = std::make_shared<MediaState>();
-        m_media->stt_url = GetString(m_config, "stt_url");
     }
     // Ask every in-call publisher for its offer (leg-2: requestoffer is
     // the listen-only entry — publishers don't push offers to new seats).
@@ -847,50 +971,69 @@ void CallAdapter::HandleOffer(const std::string& senderSid,
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         mySid = m_client ? m_client->session_id() : "";
-        // An offer can be handled before JoinCall reaches its media
-        // setup: the client is started, and the seat marked in-call,
-        // first. A media state created here therefore carries the STT
-        // endpoint from the start - the pipeline built below captures it
-        // once, for the call, and an empty capture would silence every
-        // utterance from this publisher.
+        // JoinCall creates the call's media state before the client
+        // starts, so an offer finds it here with the relay pair and the
+        // STT endpoint from the start. A state that is missing (a frame
+        // still delivered while the seat is leaving) is still created:
+        // the pipeline built below captures the STT endpoint once, for
+        // the call, and an empty capture would silence every utterance
+        // from this publisher.
         if (!m_media) m_media = std::make_shared<MediaState>();
         m_media->stt_url = GetString(m_config, "stt_url");
     }
 
     rtc::Configuration rtcCfg;
+    const char* relaySource = nullptr; // said in the subscription line below
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         const std::string stun = GetString(m_config, "stun_server");
         if (!stun.empty()) {
             rtcCfg.iceServers.emplace_back(stun);
         }
-        // Invariant: both credentials are non-empty whenever turn_server
-        // is. JoinCall refuses to enter a room otherwise
-        // (MissingRelayCredentials, above), and the frame handler that
-        // leads here is registered by JoinCall alone, so an offer can only
-        // arrive on a config that passed that gate. Keep the gate if
-        // another way into a room is ever added: libnice segfaults on an
-        // empty relay password.
         const std::string turn = GetString(m_config, "turn_server");
         if (!turn.empty()) {
-            // turn_server = "host[:port]"; service defaults to 3478
-            // (eturnal's published TURN port in this deployment).
-            const auto colon = turn.find(':');
-            const std::string host =
-                colon == std::string::npos ? turn : turn.substr(0, colon);
-            const std::string service =
-                colon == std::string::npos ? "3478" : turn.substr(colon + 1);
-            const std::string turnUser = GetString(m_config, "turn_user", "");
-            const std::string turnPass = GetString(m_config, "turn_password", "");
+            const auto [host, service] = RelayHostAndService(turn);
+            // #361: the pair for THIS call — minted by Talk at the join,
+            // else the config pair — lives on the media state, never in
+            // the config. JoinCall lets no call start without a complete
+            // pair when turn_server is set, and the frame handler that
+            // leads here is registered by JoinCall alone; this check is
+            // the last line of defence, because libnice segfaults on an
+            // empty relay password. Keep it if another way into a room is
+            // ever added.
+            const calls::RelayCredentials pair =
+                m_media ? m_media->relay : calls::RelayCredentials{};
             // Leg-2's proven shape: BOTH relay transports. UDP relay
             // preferred; TCP carries media when server→host UDP is
-            // filtered (run-9 ICE failure shape — both sides Failed with
-            // no working candidate pair).
-            rtcCfg.iceServers.emplace_back(host, service, turnUser, turnPass,
-                                           rtc::IceServer::RelayType::TurnUdp);
-            rtcCfg.iceServers.emplace_back(host, service, turnUser, turnPass,
-                                           rtc::IceServer::RelayType::TurnTcp);
+            // filtered (run-9 ICE failure shape — both sides Failed
+            // with no working candidate pair). The list is empty for an
+            // incomplete pair.
+            const std::vector<calls::RelayIceServer> relays =
+                calls::RelayIceServers(host, service, pair);
+            if (relays.empty()) {
+                ALOG_ERROR("calls", "Relay "
+                            << host << " is configured but this call holds "
+                               "no complete relay pair — the subscription to "
+                            << senderSid.substr(0, 8) << " is built WITHOUT "
+                               "the relay (an empty relay password would "
+                               "crash the daemon inside libnice)");
+            } else {
+                for (const auto& relay : relays) {
+                    rtcCfg.iceServers.emplace_back(
+                        relay.host, relay.service, relay.user, relay.password,
+                        relay.tcp ? rtc::IceServer::RelayType::TurnTcp
+                                  : rtc::IceServer::RelayType::TurnUdp);
+                }
+                relaySource =
+                    pair.source == calls::RelayCredentialSource::Talk
+                        ? "minted by Talk for this call"
+                        : "from the channel config";
+            }
         }
+    }
+    if (relaySource) {
+        ALOG_INFO("calls", "Subscription to " << senderSid.substr(0, 8)
+                  << ": relay over UDP and TCP, credentials " << relaySource);
     }
 
     auto pc = std::make_shared<rtc::PeerConnection>(rtcCfg);

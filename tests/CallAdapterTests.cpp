@@ -10,8 +10,10 @@
 
 #include <json/json.h>
 
+#include <initializer_list>
 #include <iostream>
 #include <string>
+#include <vector>
 
 using animus::kernel::CallAdapter;
 
@@ -190,6 +192,285 @@ int main() {
         check(wire::MidToMlineIndex(sdp, "7") == -1 &&
                   wire::MidToMlineIndex("", "0") == -1,
               "m-line index: unknown mid / empty SDP -> -1");
+    }
+
+    // --- SignalingWire: the relay pair for a call (#361). Talk's
+    // signaling/settings answer lists the relays in `turnservers`, one
+    // entry per relay with the pair minted for that request (username
+    // "<expiry>:<session>", credential). The seat reads the pair there
+    // once per join. The selection must run offline: the resolver is a
+    // scripted table and every host is a documentation name.
+    {
+        namespace wire = animus::kernel::calls;
+        int asked = 0;  // times a rule below consulted the resolver
+        const wire::AddressResolver table =
+            [&](const std::string& host, std::vector<std::string>* out) {
+                ++asked;
+                out->clear();
+                // Talk names the relay under its own subdomain; a config
+                // may name the bare domain. One machine behind both.
+                if (host == "relay.example" || host == "turn.relay.example") {
+                    *out = {"192.0.2.10"};
+                    return true;
+                }
+                if (host == "far.example") {
+                    *out = {"192.0.2.99"};
+                    return true;
+                }
+                return false;  // does not resolve
+            };
+
+        // ParseIceServerUrl: the host of a URL as Talk lists it
+        {
+            std::string host = "stale";
+            check(wire::ParseIceServerUrl(
+                      "turn:turn.relay.example:3478?transport=udp", &host) &&
+                      host == "turn.relay.example",
+                  "ice url: turn:host:port?transport -> the host");
+            check(wire::ParseIceServerUrl("turns:Relay.Example", &host) &&
+                      host == "relay.example",
+                  "ice url: turns, upper-case host -> lower-cased host");
+            check(wire::ParseIceServerUrl("stun:192.0.2.1:3478", &host) &&
+                      host == "192.0.2.1",
+                  "ice url: stun with an address");
+            check(wire::ParseIceServerUrl("turn:[2001:db8::1]:3478?transport=tcp",
+                                          &host) &&
+                      host == "2001:db8::1",
+                  "ice url: bracketed IPv6 literal -> the address without brackets");
+            check(wire::ParseIceServerUrl(" turn:relay.example ", &host) &&
+                      host == "relay.example",
+                  "ice url: surrounding whitespace is ignored");
+            check(wire::ParseIceServerUrl("turn:relay.example/turn", &host) &&
+                      host == "relay.example",
+                  "ice url: a path ends the host");
+            check(!wire::ParseIceServerUrl("https://relay.example", &host) &&
+                      host.empty(),
+                  "ice url: not an ICE scheme -> rejected, host cleared");
+            check(!wire::ParseIceServerUrl("turn:", &host) &&
+                      !wire::ParseIceServerUrl(":3478", &host) &&
+                      !wire::ParseIceServerUrl("turn:/turn", &host) &&
+                      !wire::ParseIceServerUrl("", &host),
+                  "ice url: no scheme / no host -> rejected");
+            check(wire::ParseIceServerUrl("turn:relay.example", nullptr) &&
+                      !wire::ParseIceServerUrl("relay.example", nullptr),
+                  "ice url: asks for no host output");
+        }
+
+        // TurnServersFromSettings: Talk's list, read without trusting it
+        {
+            check(wire::TurnServersFromSettings(Json::Value()).empty() &&
+                      wire::TurnServersFromSettings(
+                          Parse(R"({"server":"ws://x"})"))
+                          .empty() &&
+                      wire::TurnServersFromSettings(Parse(R"({"turnservers":{}})"))
+                          .empty(),
+                  "turnservers: no answer / no key / not a list -> no entries");
+            const auto list = wire::TurnServersFromSettings(Parse(
+                R"({"turnservers":[)"
+                R"("skip me",7,)"
+                R"({"urls":"turn:not-a-list","username":"u","credential":"c"},)"
+                R"({"urls":["turn:a.example",5,"turn:b.example"],)"
+                R"("username":3,"credential":"c2"},)"
+                R"({}]})"));
+            check(list.size() == 3,
+                  "turnservers: only object entries are read (got " +
+                      std::to_string(list.size()) + ")");
+            if (list.size() == 3) {
+                check(list[0].urls.empty() && list[0].username == "u" &&
+                          list[0].credential == "c",
+                      "turnservers: urls that are not a list give no URLs; the pair is read");
+                check(list[1].urls.size() == 2 && list[1].urls[0] == "turn:a.example" &&
+                          list[1].urls[1] == "turn:b.example" &&
+                          list[1].username.empty() && list[1].credential == "c2",
+                      "turnservers: non-string URLs and a non-string username are skipped");
+                check(list[2].urls.empty() && list[2].username.empty() &&
+                          list[2].credential.empty(),
+                      "turnservers: an empty entry is empty");
+            }
+            const auto camel = wire::TurnServersFromSettings(Parse(
+                R"({"turnServers":[{"urls":["turn:a.example"],)"
+                R"("username":"u","credential":"c"}]})"));
+            check(camel.size() == 1 && camel[0].credential == "c",
+                  "turnservers: the camelCase spelling of the key is read too");
+        }
+
+        // SameRelay: is the host Talk lists the configured relay?
+        {
+            asked = 0;
+            check(wire::SameRelay("Relay.Example", " relay.example ", table) &&
+                      asked == 0,
+                  "same relay: the same name (case, whitespace aside) asks no resolver");
+            check(wire::SameRelay("[2001:db8::1]", "2001:db8::1", table) && asked == 0,
+                  "same relay: a bracketed IPv6 literal is the bare address");
+            check(wire::SameRelay("relay.example", "turn.relay.example", table) &&
+                      asked == 2,
+                  "same relay: other name, shared address -> the same relay (both names resolved)");
+            check(!wire::SameRelay("relay.example", "far.example", table),
+                  "same relay: other name, other address -> not the same relay");
+            check(!wire::SameRelay("relay.example", "nope.example", table),
+                  "same relay: a host that does not resolve -> not the same relay");
+            check(!wire::SameRelay("relay.example", "turn.relay.example", nullptr),
+                  "same relay: no resolver -> only the same name counts");
+            check(!wire::SameRelay("", "relay.example", table) &&
+                      !wire::SameRelay("relay.example", "", table),
+                  "same relay: an empty name is never the same relay");
+        }
+
+        // SelectRelayCredentials: which pair a call's peer connections use
+        {
+            using Src = wire::RelayCredentialSource;
+            const auto entry = [](const std::string& url, const std::string& user,
+                                  const std::string& credential) {
+                Json::Value e(Json::objectValue);
+                e["urls"].append(url);
+                e["username"] = user;
+                e["credential"] = credential;
+                return e;
+            };
+            const auto answer = [](std::initializer_list<Json::Value> entries) {
+                Json::Value s(Json::objectValue);
+                s["turnservers"] = Json::Value(Json::arrayValue);
+                for (const auto& e : entries) s["turnservers"].append(e);
+                return s;
+            };
+            // What the internal lane hands in: no settings answer at all.
+            const Json::Value noAnswer;
+
+            auto r = wire::SelectRelayCredentials(
+                "", "config-user", "config-password",
+                answer({entry("turn:relay.example", "talk-user", "talk-password")}),
+                table);
+            check(r.source == Src::None && r.user.empty() && r.password.empty(),
+                  "relay pair: no turn_server -> no pair, whatever Talk lists");
+
+            asked = 0;
+            r = wire::SelectRelayCredentials(
+                "relay.example", "config-user", "config-password",
+                answer({entry("turn:relay.example:3478?transport=udp",
+                              "talk-user", "talk-password")}),
+                table);
+            check(r.source == Src::Talk && r.user == "talk-user" &&
+                      r.password == "talk-password" && asked == 0,
+                  "relay pair: Talk lists the relay -> the pair Talk minted, no lookup");
+
+            asked = 0;
+            r = wire::SelectRelayCredentials(
+                "relay.example", "config-user", "config-password",
+                answer({entry("turns:turn.relay.example?transport=tcp",
+                              "talk-user", "talk-password")}),
+                table);
+            check(r.source == Src::Talk && r.user == "talk-user" &&
+                      r.password == "talk-password" && asked == 2,
+                  "relay pair: Talk names the relay otherwise, same address -> Talk's pair");
+
+            r = wire::SelectRelayCredentials(
+                "relay.example", "config-user", "config-password",
+                answer({entry("turn:far.example", "far-user", "far-password")}),
+                table);
+            check(r.source == Src::Config && r.user == "config-user" &&
+                      r.password == "config-password",
+                  "relay pair: Talk lists only another relay -> the config pair");
+
+            r = wire::SelectRelayCredentials(
+                "relay.example", "config-user", "",
+                answer({entry("turn:far.example", "far-user", "far-password")}),
+                table);
+            check(r.source == Src::None && r.user.empty() && r.password.empty(),
+                  "relay pair: another relay listed, config pair incomplete -> none");
+
+            r = wire::SelectRelayCredentials(
+                "relay.example", "config-user", "config-password", answer({}),
+                table);
+            check(r.source == Src::Config && r.user == "config-user",
+                  "relay pair: Talk lists no relay -> the config pair");
+
+            // A half of a pair is never used, from either side.
+            r = wire::SelectRelayCredentials(
+                "relay.example", "config-user", "config-password",
+                answer({entry("turn:relay.example", "talk-user", ""),
+                        entry("turn:far.example", "", "orphan-password"),
+                        entry("turn:relay.example?transport=tcp", "later-user",
+                              "later-password")}),
+                table);
+            check(r.source == Src::Talk && r.user == "later-user" &&
+                      r.password == "later-password",
+                  "relay pair: an entry missing a half is skipped; the next one "
+                  "for the relay is used");
+
+            r = wire::SelectRelayCredentials(
+                "relay.example", "", "",
+                answer({entry("turn:relay.example", "talk-user", "")}), table);
+            check(r.source == Src::None && r.user.empty() && r.password.empty(),
+                  "relay pair: Talk lists the relay with an empty credential and "
+                  "the config has no pair -> none (the shape that killed libnice)");
+
+            r = wire::SelectRelayCredentials(
+                "relay.example", "config-user", "",
+                answer({entry("turn:relay.example", "talk-user", "")}), table);
+            check(r.source == Src::None,
+                  "relay pair: a half on both sides -> none");
+
+            Json::Value twoUrls(Json::objectValue);
+            twoUrls["urls"].append("turn:far.example");
+            twoUrls["urls"].append("turn:relay.example?transport=udp");
+            twoUrls["username"] = "second-url-user";
+            twoUrls["credential"] = "second-url-password";
+            r = wire::SelectRelayCredentials(
+                "relay.example", "config-user", "config-password",
+                answer({twoUrls,
+                        entry("turn:relay.example", "last-user", "last-password")}),
+                table);
+            check(r.source == Src::Talk && r.user == "second-url-user" &&
+                      r.password == "second-url-password",
+                  "relay pair: the match may sit on any URL of an entry, and the "
+                  "first matching entry wins");
+
+            r = wire::SelectRelayCredentials("relay.example", "config-user",
+                                             "config-password", noAnswer, nullptr);
+            check(r.source == Src::Config && r.user == "config-user" &&
+                      r.password == "config-password",
+                  "relay pair: no settings answer (the internal lane), config pair "
+                  "complete -> the config pair");
+            r = wire::SelectRelayCredentials("relay.example", "config-user", "",
+                                             noAnswer, nullptr);
+            check(r.source == Src::None && r.user.empty() && r.password.empty(),
+                  "relay pair: no settings answer, config pair incomplete -> none");
+        }
+
+        // RelayIceServers: the entries the media stack is handed. A pure
+        // rule, so it is proven here: the loopback join suite never
+        // delivers an offer, and a real TURN exchange needs a network.
+        {
+            wire::RelayCredentials pair;
+            pair.user = "talk-user";
+            pair.password = "talk-password";
+            pair.source = wire::RelayCredentialSource::Talk;
+            const auto servers =
+                wire::RelayIceServers("relay.example", "3478", pair);
+            check(servers.size() == 2 &&
+                      servers[0].host == "relay.example" &&
+                      servers[0].service == "3478" &&
+                      servers[0].user == "talk-user" &&
+                      servers[0].password == "talk-password" &&
+                      !servers[0].tcp && servers[1].tcp &&
+                      servers[1].host == "relay.example" &&
+                      servers[1].service == "3478" &&
+                      servers[1].user == "talk-user" &&
+                      servers[1].password == "talk-password",
+                  "relay servers: UDP first, then TCP, both carrying the "
+                  "call's own pair");
+            pair.password.clear();
+            check(wire::RelayIceServers("relay.example", "3478", pair).empty(),
+                  "relay servers: a pair with no password gives no entry");
+            pair.password = "talk-password";
+            pair.user.clear();
+            check(wire::RelayIceServers("relay.example", "3478", pair).empty(),
+                  "relay servers: a pair with no username gives no entry");
+            check(wire::RelayIceServers("relay.example", "3478",
+                                        wire::RelayCredentials{})
+                      .empty(),
+                  "relay servers: no pair gives no entry");
+        }
     }
 
     if (failures > 0) {
