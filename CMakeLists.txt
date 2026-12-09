@@ -226,6 +226,7 @@ if(ANIMUS_WITH_CALLS)
     src/kernel/calls/SignalingClient.cpp
     src/kernel/channel/CallAdapter.cpp
     src/kernel/calls/AudioInPipeline.cpp
+    src/kernel/calls/AudioOutPipeline.cpp
   )
 else()
   set(ANIMUS_CALLS_SOURCES "")
@@ -1028,6 +1029,26 @@ if(ANIMUS_BUILD_TESTS)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
       )
       add_test(NAME AudioInPipelineTests COMMAND animus_audio_in_pipeline_tests)
+
+      # #338: audio-out pipeline offline gates — WAV chunk walk and its
+      # named rejections, the polyphase resampler, the Opus frame contract
+      # through a real decode roundtrip, the pacer on a fake clock.
+      add_executable(animus_audio_out_pipeline_tests
+        tests/AudioOutPipelineTests.cpp
+        src/kernel/calls/AudioOutPipeline.cpp
+      )
+      # The kernel links opus PRIVATE and this suite decodes every packet
+      # it produces, so the codec is linked here as well.
+      target_link_libraries(animus_audio_out_pipeline_tests PRIVATE
+        animus_kernel jsoncpp_lib opus)
+      target_include_directories(animus_audio_out_pipeline_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${JSONCPP_INCLUDE_DIRS}
+      )
+      set_target_properties(animus_audio_out_pipeline_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+      )
+      add_test(NAME AudioOutPipelineTests COMMAND animus_audio_out_pipeline_tests)
 
       # #337 leg-3 replay gate: real fvad over the Phase-0 capture vs the
       # Python reference manifest (operational tool — audio is
