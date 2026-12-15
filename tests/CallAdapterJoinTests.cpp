@@ -542,6 +542,20 @@ Json::Value MarkerData() {
     return data;
 }
 
+// What the signaling server sends when the room's in-call list changes
+// (#338) — the shape SignalingClient reads: one user, in call.
+Json::Value ParticipantsEvent() {
+    Json::Value frame(Json::objectValue);
+    frame["type"] = "event";
+    frame["event"]["target"] = "participants";
+    Json::Value user(Json::objectValue);
+    user["sessionId"] = kPublisherSid;
+    user["userId"] = "publisher";
+    user["inCall"] = 1;
+    frame["event"]["update"]["users"].append(user);
+    return frame;
+}
+
 struct SignalingFake {
     // One signaling connection, as the server saw it.
     struct Conn {
@@ -583,6 +597,13 @@ struct SignalingFake {
     // #338: refuse the seat's own publisher offer with kRefusalCode, then
     // send the marker.
     void RefuseOffers() { refuseOffers_ = true; }
+
+    // #338: say twice that a publisher is in the call (participants
+    // events), then the marker, and never deliver that publisher's
+    // offer. Twice, because which of the seat's two triggers asks first
+    // (the join, or the event) is a race: with one event a seat that
+    // forgets its first ask may pass, with two it cannot.
+    void PublisherEventsAfterRoom() { publisherEvents_ = true; }
 
     std::vector<Conn> Conns() const {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -643,10 +664,12 @@ private:
     // Server side of the standalone-signaling handshake: hello -> hello
     // (session id), room -> room — and, when asked, a publisher's offer
     // followed by the marker; and, when asked, the hub's refusal of the
-    // seat's own publisher offer, followed by the marker too. Anything
+    // seat's own publisher offer, followed by the marker too; and, when
+    // asked, two participants events, followed by the marker. Anything
     // else is left alone.
     static void Script(int fd, const std::string& payload, int connNumber,
-                       bool offerAfterRoom, bool refuseOffers) {
+                       bool offerAfterRoom, bool refuseOffers,
+                       bool publisherEvents) {
         const Json::Value f = Parse(payload);
         if (!f.isObject() || !f["id"].isString()) return;
         const std::string type = StrAt(f, "type");
@@ -664,6 +687,10 @@ private:
             SendFrame(fd, ToJson(reply));
             if (offerAfterRoom) {
                 SendFrame(fd, ToJson(MessageFrame(kPublisherSid, OfferData())));
+                SendFrame(fd, ToJson(MessageFrame(kMarkerSid, MarkerData())));
+            } else if (publisherEvents) {
+                SendFrame(fd, ToJson(ParticipantsEvent()));
+                SendFrame(fd, ToJson(ParticipantsEvent()));
                 SendFrame(fd, ToJson(MessageFrame(kMarkerSid, MarkerData())));
             }
         } else if (refuseOffers && type == "message" &&
@@ -764,7 +791,8 @@ private:
                         conns_[index].texts.push_back(payload);
                     }
                     Script(fd, payload, static_cast<int>(index),
-                           offerAfterRoom_.load(), refuseOffers_.load());
+                           offerAfterRoom_.load(), refuseOffers_.load(),
+                           publisherEvents_.load());
                 }
             }
             if (closed) break;
@@ -788,6 +816,7 @@ private:
     uint16_t port_{0};
     std::atomic<bool> offerAfterRoom_{false};
     std::atomic<bool> refuseOffers_{false};
+    std::atomic<bool> publisherEvents_{false};
 };
 
 // ---------------------------------------------------------------------------
@@ -1719,6 +1748,20 @@ std::string WireTypes(const SignalingFake::Conn& conn) {
     return saw;
 }
 
+// #338: how many times the seat asked the publisher for its offer, as
+// the server saw it: `requestoffer` messages addressed to that session.
+size_t OfferRequestsTo(const SignalingFake::Conn& conn,
+                       const std::string& sid) {
+    size_t n = 0;
+    for (const auto& text : conn.texts) {
+        const Json::Value f = Parse(text);
+        if (StrAt(f, "type") != "message") continue;
+        if (StrAt(f["message"]["recipient"], "sessionid") != sid) continue;
+        if (StrAt(f["message"]["data"], "type") == "requestoffer") ++n;
+    }
+    return n;
+}
+
 // #338: `say` needs a publisher the hub has. When the hub refuses the
 // seat's offer, the join still stands (the seat listens without a
 // publisher), and `say` fails at once with the hub's own words rather than
@@ -1885,6 +1928,69 @@ void ScenarioSayOfferRefused() {
     }
 }
 
+// #338: one ask per publisher. The join asks every in-call publisher for
+// its offer, and so does every participants event. A live call on Dec 15
+// 2026 showed what happened while the first offer was still on its way:
+// nothing said "asked", so the second trigger asked again, the publisher
+// built a second offer, the second one replaced a subscription that was
+// still connecting, and the seat heard nothing for the whole call. The
+// fake never delivers the offer here, so the seat stays in that waiting
+// state for every trigger.
+void ScenarioOfferAskedOnce() {
+    std::cout << "\n-- offer request: the publisher is asked once while its "
+                 "offer is still on its way\n";
+    Fixture f{"manual"};
+    if (!f.started) {
+        check(false, "offer request: fixture up — " + f.startError);
+        return;
+    }
+    const size_t connIndex = f.ws.Conns().size();
+    f.ws.PublisherEventsAfterRoom();
+    std::string log;
+    std::string error;
+    bool joined = false;
+    bool handled = false;
+    size_t asked = 0;
+    {
+        // The events are handled on the signaling thread: a capture that
+        // can be read while it is written to.
+        SharedLogCapture capture;
+        joined = f.adapter.JoinCall("roomAsk", &error);
+        handled = WaitUntil([&] { return Has(capture.str(), kMarkerLine); });
+        // Both events before the marker were handled to the end. An ask
+        // the seat does send now is already on its way to the server:
+        // wait for the first, then give a second time to get there.
+        WaitUntil([&] {
+            const auto conns = f.ws.Conns();
+            return conns.size() > connIndex &&
+                   OfferRequestsTo(conns[connIndex], kPublisherSid) >= 1;
+        });
+        std::this_thread::sleep_for(300ms);
+        const auto conns = f.ws.Conns();
+        if (conns.size() > connIndex)
+            asked = OfferRequestsTo(conns[connIndex], kPublisherSid);
+        log = capture.str();
+    }
+    check(joined, "offer request: call.join reports success" +
+                      (error.empty() ? std::string() : " — " + error));
+    check(handled, "offer request: the events were handled while the call lasted" +
+                       (handled ? std::string() : " — log: " + log));
+    check(Has(log, "Requesting offer from " + kPublisherShort),
+          "offer request: the publisher is asked for its offer");
+    check(asked == 1, "offer request: asked exactly once (the server saw " +
+                          std::to_string(asked) + ")");
+    check(!Has(log, "[ERROR]"), "offer request: no error-level line");
+    check(!Has(log, kSecret) && !Has(log, kPassword),
+          "offer request: no cookie value, no app password in the log");
+
+    std::string leaveError;
+    check(f.adapter.LeaveCall(&leaveError),
+          "offer request: call.leave succeeds" +
+              (leaveError.empty() ? std::string() : " — " + leaveError));
+    check(WaitForClose(f, connIndex),
+          "offer request: the leave closed the signaling connection");
+}
+
 int main() {
     {
         Fixture f;
@@ -1912,6 +2018,10 @@ int main() {
 
     // #338: the hub will not have the seat's publisher, on its own fixture.
     ScenarioSayOfferRefused();
+
+    // #338: a publisher is asked for its offer once while that offer is
+    // still on its way, on its own fixture.
+    ScenarioOfferAskedOnce();
 
     if (failures > 0) {
         std::cout << "CALL ADAPTER JOIN TESTS FAILED (" << failures << ")\n";

@@ -619,6 +619,13 @@ struct CallAdapter::MediaState {
         std::chrono::steady_clock::time_point offerAt{}; // stalled-guard clock
     };
     std::map<std::string, Publisher> pubs; // by signaling session id
+    // Offers asked for and not arrived yet (publisher session id -> when
+    // asked). `pubs` has no entry for a publisher until its offer is
+    // handled, so a request in flight was invisible to the next pass: the
+    // join and the first participants event both asked, the second offer
+    // replaced a subscription still connecting, and the seat heard
+    // nothing for the call (#338 live witness, Dec 15 2026).
+    std::map<std::string, std::chrono::steady_clock::time_point> asked;
     std::string stt_url;
     // #361: the relay pair this call's peer connections are built with —
     // minted by Talk for this join, else the config pair. It lives here,
@@ -1224,6 +1231,7 @@ void CallAdapter::HandleOffer(const std::string& senderSid,
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         pubPtr = &m_media->pubs[senderSid]; // map::operator[] creates the entry
+        m_media->asked.erase(senderSid); // the asked-for offer has arrived
     }
     MediaState::Publisher& pub = *pubPtr;
     pub.pc = pc;
@@ -1553,6 +1561,17 @@ void CallAdapter::RequestOffersFromInCall() {
                         continue;
                     }
                 }
+                // An offer asked for and not arrived yet is on its way.
+                // Asking again makes the publisher build a second offer
+                // that replaces the first subscription mid-setup. A
+                // request nothing answered for the grace period counts as
+                // lost, like a subscription that never left "New".
+                const auto asked = m_media->asked.find(p.session_id);
+                if (asked != m_media->asked.end() &&
+                    now - asked->second <= std::chrono::seconds(15)) {
+                    ++held;
+                    continue;
+                }
             }
             publishers.push_back(p.session_id);
         }
@@ -1565,9 +1584,25 @@ void CallAdapter::RequestOffersFromInCall() {
         return;
     }
     for (const auto& sid : publishers) {
-        ALOG_INFO("calls", "Requesting offer from " << sid.substr(0, 8));
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_client) m_client->RequestOffer(sid);
+        if (!m_client) continue;
+        if (m_media) {
+            // Read again under the lock that sends: a pass that was
+            // still building its list when another pass asked must not
+            // ask a second time.
+            const auto asked = m_media->asked.find(sid);
+            if (asked != m_media->asked.end() &&
+                std::chrono::steady_clock::now() - asked->second <=
+                    std::chrono::seconds(15)) {
+                continue;
+            }
+        }
+        ALOG_INFO("calls", "Requesting offer from " << sid.substr(0, 8));
+        // Remembered only once the request is on its way: a send that
+        // failed leaves the next pass free to ask again.
+        if (m_client->RequestOffer(sid) && m_media) {
+            m_media->asked[sid] = std::chrono::steady_clock::now();
+        }
     }
 }
 
