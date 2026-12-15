@@ -607,6 +607,32 @@ bool ChannelManager::JoinCall(const std::string& channelName,
     return adapter->JoinCall(roomToken, error);
 }
 
+bool ChannelManager::SayCall(const std::string& channelName,
+                             const std::string& text,
+                             std::string* error) {
+    // Resolve under the lock, speak OUTSIDE it — as JoinCall does. SayCall
+    // blocks for the publisher to come up (bounded 20 s), one TTS request
+    // and the paced playback of the phrase; under this mutex that would
+    // stall every adapter send. The raw pointer is safe for the manager's
+    // lifetime: adapters are destroyed only in Stop()/Shutdown, which
+    // cannot run concurrently with a tool call.
+    IChannelAdapter* adapter = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_adaptersMutex);
+        auto it = m_adapters.find(channelName);
+        if (it == m_adapters.end()) {
+            if (error) *error = "channel not found: " + channelName;
+            return false;
+        }
+        if (m_adapterTypes[channelName] != "calls") {
+            if (error) *error = "not a calls channel: " + channelName;
+            return false;
+        }
+        adapter = it->second.get();
+    }
+    return adapter->SayCall(text, error);
+}
+
 bool ChannelManager::LeaveCall(const std::string& channelName,
                                std::string* error) {
     // Resolve under the lock, leave OUTSIDE it - as JoinCall does. Since

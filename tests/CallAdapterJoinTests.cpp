@@ -67,6 +67,28 @@ bool Has(const std::string& haystack, const std::string& needle) {
     return haystack.find(needle) != std::string::npos;
 }
 
+// The publisher's stage lines in a log, each up to its reason — what a
+// check prints when the move it expected is not among them.
+std::string StageLines(const std::string& log) {
+    std::string out;
+    size_t pos = 0;
+    while (pos < log.size()) {
+        const size_t at = log.find("Publisher ", pos);
+        if (at == std::string::npos) break;
+        const size_t end = log.find('\n', at);
+        const size_t stop = (end == std::string::npos) ? log.size() : end;
+        const std::string line = log.substr(at, stop - at);
+        if (line.find(" -> ") != std::string::npos) {
+            const size_t colon = line.find(": ");
+            if (!out.empty()) out += " | ";
+            out += line.substr(0, (colon == std::string::npos) ? line.size()
+                                                              : colon);
+        }
+        pos = stop + 1;
+    }
+    return out;
+}
+
 bool StartsWith(const std::string& s, const std::string& prefix) {
     return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
 }
@@ -462,6 +484,10 @@ const std::string kMarkerSid = "marker-session";
 const std::string kMarkerLine =
     "Offer without sdp/sender dropped (sender=marker-s)";
 
+// #338: what the hub says when it refuses the seat's own publisher offer.
+const std::string kRefusalCode = "not_allowed";
+const std::string kRefusalMessage = "the seat may not publish in this room";
+
 // A `message` as the standalone signaling server delivers it — the shape
 // CallAdapter::HandleSignalFrame reads: the sender's session id, and the
 // data under `message`.
@@ -554,6 +580,10 @@ struct SignalingFake {
     // marker frame (see kMarkerLine).
     void OfferAfterRoom() { offerAfterRoom_ = true; }
 
+    // #338: refuse the seat's own publisher offer with kRefusalCode, then
+    // send the marker.
+    void RefuseOffers() { refuseOffers_ = true; }
+
     std::vector<Conn> Conns() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return conns_;
@@ -612,9 +642,11 @@ private:
 
     // Server side of the standalone-signaling handshake: hello -> hello
     // (session id), room -> room — and, when asked, a publisher's offer
-    // followed by the marker. Anything else is left alone.
+    // followed by the marker; and, when asked, the hub's refusal of the
+    // seat's own publisher offer, followed by the marker too. Anything
+    // else is left alone.
     static void Script(int fd, const std::string& payload, int connNumber,
-                       bool offerAfterRoom) {
+                       bool offerAfterRoom, bool refuseOffers) {
         const Json::Value f = Parse(payload);
         if (!f.isObject() || !f["id"].isString()) return;
         const std::string type = StrAt(f, "type");
@@ -634,6 +666,18 @@ private:
                 SendFrame(fd, ToJson(MessageFrame(kPublisherSid, OfferData())));
                 SendFrame(fd, ToJson(MessageFrame(kMarkerSid, MarkerData())));
             }
+        } else if (refuseOffers && type == "message" &&
+                   f["message"].isObject() &&
+                   StrAt(f["message"]["data"], "type") == "offer") {
+            // #338: what the hub says when it will not have the seat's
+            // publisher — an error carrying the request's own id — and
+            // then the marker, so a test can tell the refusal was handled
+            // to the end.
+            reply["type"] = "error";
+            reply["error"]["code"] = kRefusalCode;
+            reply["error"]["message"] = kRefusalMessage;
+            SendFrame(fd, ToJson(reply));
+            SendFrame(fd, ToJson(MessageFrame(kMarkerSid, MarkerData())));
         }
     }
 
@@ -720,7 +764,7 @@ private:
                         conns_[index].texts.push_back(payload);
                     }
                     Script(fd, payload, static_cast<int>(index),
-                           offerAfterRoom_.load());
+                           offerAfterRoom_.load(), refuseOffers_.load());
                 }
             }
             if (closed) break;
@@ -743,6 +787,7 @@ private:
     std::thread clientThread_;
     uint16_t port_{0};
     std::atomic<bool> offerAfterRoom_{false};
+    std::atomic<bool> refuseOffers_{false};
 };
 
 // ---------------------------------------------------------------------------
@@ -1639,6 +1684,207 @@ void ScenarioRelayPairReachesSubscription() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// #338: the hub will not have the seat's publisher
+// ---------------------------------------------------------------------------
+
+// The `message.data` of a session-message frame, or null.
+Json::Value MessageData(const Json::Value& frame) {
+    if (!frame.isObject() || !frame.isMember("message") ||
+        !frame["message"].isObject()) {
+        return Json::Value();
+    }
+    return frame["message"]["data"];
+}
+
+// The frames by which the seat offered its own publisher.
+std::vector<Json::Value> PublisherOffers(const SignalingFake::Conn& conn) {
+    std::vector<Json::Value> offers;
+    for (const auto& text : conn.texts) {
+        const Json::Value frame = Parse(text);
+        if (StrAt(frame, "type") == "message" &&
+            StrAt(MessageData(frame), "type") == "offer") {
+            offers.push_back(frame);
+        }
+    }
+    return offers;
+}
+
+// The types of a connection's text frames, in order, as CheckTornDown
+// prints them: " hello; room;".
+std::string WireTypes(const SignalingFake::Conn& conn) {
+    std::string saw;
+    for (const auto& text : conn.texts)
+        saw += " " + StrAt(Parse(text), "type") + ";";
+    return saw;
+}
+
+// #338: `say` needs a publisher the hub has. When the hub refuses the
+// seat's offer, the join still stands (the seat listens without a
+// publisher), and `say` fails at once with the hub's own words rather than
+// after a whole publisher wait. The refused build is not reused: each `say`
+// builds the publisher again, and the hub refuses that one too.
+void ScenarioSayOfferRefused() {
+    std::cout << "\n-- #338: the hub refuses the seat's offer: say fails at "
+                 "once, by name\n";
+    // Nothing listens at port 1 on loopback: a say that got as far as
+    // text-to-speech would fail there, under another name.
+    Json::Value extra(Json::objectValue);
+    extra["tts_url"] = "http://127.0.0.1:1/tts";
+    const std::string phrase = "A phrase the hub will not carry";
+    const std::string refused = "the hub refused the seat's offer (" +
+                                kRefusalCode + ": " + kRefusalMessage + ")";
+    Fixture f{"manual", {}, extra};
+    if (!f.started) {
+        check(false, "refused: fixture up — " + f.startError);
+        return;
+    }
+    f.ws.RefuseOffers();
+    f.ocs.callJoinStatus = 200;
+    const size_t connIndex = f.ws.Conns().size();
+
+    bool joined = false;
+    bool handled = false;
+    std::string log;
+    std::string error;
+    {
+        // The offer goes out and its refusal comes back on other threads,
+        // so their lines arrive after JoinCall returns: a capture that can
+        // be read while it is written to. The marker follows the refusal
+        // (frames are handled in order on one thread), so this line says
+        // the refusal was handled to the end.
+        SharedLogCapture capture;
+        joined = f.adapter.JoinCall("roomRefused", &error);
+        handled = WaitUntil([&] { return Has(capture.str(), kMarkerLine); });
+        log = capture.str();
+    }
+    check(joined, "refused: call.join reports success — the seat listens "
+                  "without a publisher" +
+                      (error.empty() ? std::string() : " — " + error));
+    check(handled, "refused: the seat's offer went out, and the hub's "
+                   "refusal was handled" +
+                       (handled ? std::string() : " — log: " + log));
+    check(Has(log, "Publisher offer built ("),
+          "refused: the publisher was built at join, and offered");
+    check(Has(log, "The hub refused the publisher's offer: " + kRefusalCode +
+                       " - " + kRefusalMessage),
+          "refused: the log names the hub's refusal");
+    check(Has(log, "Publisher offering -> failed: " + refused),
+          "refused: the publisher's stage is failed, with the hub's words" +
+              (Has(log, "Publisher offering -> failed: " + refused)
+                   ? std::string()
+                   : " — stage lines: " + StageLines(log)));
+    check(!Has(log, "Publisher not started at join"),
+          "refused: the build itself started — the hub is what refused it");
+    check(!Has(log, "[ERROR]"), "refused: no error-level line at join");
+    check(!Has(log, kSecret) && !Has(log, kPassword),
+          "refused: no cookie value in the log at join");
+
+    {
+        const auto conns = f.ws.Conns();
+        if (conns.size() != connIndex + 1) {
+            check(false, "refused: one signaling connection for the call (got " +
+                             std::to_string(conns.size()) + ")");
+        } else {
+            const std::vector<Json::Value> offers =
+                PublisherOffers(conns[connIndex]);
+            check(offers.size() == 1,
+                  "refused: the seat offered its publisher once at join");
+            if (offers.size() == 1) {
+                const Json::Value& offer = offers[0];
+                const Json::Value data = MessageData(offer);
+                check(StrAt(offer["message"]["recipient"], "sessionid") ==
+                          "sigsess-" + std::to_string(connIndex),
+                      "refused: the offer is addressed to the seat's own "
+                      "session");
+                check(StrAt(data, "type") == "offer" &&
+                          StrAt(data, "roomType") == "video" &&
+                          StrAt(data["payload"], "type") == "offer" &&
+                          Has(StrAt(data["payload"], "sdp"), "m=audio"),
+                      "refused: it is the publisher's offer — type, room type "
+                      "and audio SDP");
+                check(StartsWith(StrAt(data, "sid"), "animus-"),
+                      "refused: the publisher speaks under its own session id");
+            }
+        }
+    }
+
+    // `say`: the refused build is given up, a new one offered and refused
+    // in its turn — and the answer comes back with the refusal, not a
+    // whole publisher wait later.
+    bool said = false;
+    double elapsed = 0;
+    {
+        SharedLogCapture capture;
+        const auto start = std::chrono::steady_clock::now();
+        said = f.adapter.SayCall(phrase, &error);
+        elapsed = std::chrono::duration<double>(
+                      std::chrono::steady_clock::now() - start)
+                      .count();
+        log = capture.str();
+    }
+    check(!said, "refused: say reports failure");
+    check(Has(error, "the seat's publisher is down: " + refused),
+          "refused: the error carries the hub's words — " + error);
+    check(elapsed < 10.0,
+          "refused: say returned at the refusal, not after a publisher wait "
+          "(" + std::to_string(elapsed) + " s)");
+    check(Has(log, "say: " + std::to_string(phrase.size()) + " characters"),
+          "refused: the phrase got past preflight — it is the publisher "
+          "that stopped it");
+    check(Has(log, "The hub refused the publisher's offer: " + kRefusalCode +
+                       " - " + kRefusalMessage),
+          "refused: the publisher say built was refused as well");
+    check(!Has(log, "audio-out: TTS refused"),
+          "refused: nothing reached text-to-speech");
+    check(!Has(log, "[ERROR]"), "refused: no error-level line during say");
+    check(!Has(log, kSecret) && !Has(log, kPassword),
+          "refused: no cookie value in the log during say");
+    {
+        const auto conns = f.ws.Conns();
+        check(conns.size() == connIndex + 1 &&
+                  PublisherOffers(conns[connIndex]).size() == 2,
+              "refused: say did not reuse the refused build — a second "
+              "offer is on the wire");
+    }
+
+    // A failed say releases the one-at-a-time flag: the next say is a
+    // fresh attempt with the same answer, not "already speaking".
+    {
+        SharedLogCapture capture;
+        said = f.adapter.SayCall(phrase, &error);
+        log = capture.str();
+    }
+    check(!said && Has(error, refused) && !Has(error, "already speaking"),
+          "refused: a second say is a fresh attempt with the same answer — " +
+              error);
+    check(Has(log, "The hub refused the publisher's offer: " + kRefusalCode +
+                       " - " + kRefusalMessage),
+          "refused: the hub refused the third build as well");
+
+    check(f.adapter.LeaveCall(&error),
+          "refused: call.leave succeeds" +
+              (error.empty() ? std::string() : " — " + error));
+    check(WaitForClose(f, connIndex),
+          "refused: the leave closed the signaling connection");
+    {
+        const Json::Value st = f.adapter.CallStatus();
+        check(!st["in_call"].asBool() && st["room"].asString().empty(),
+              "refused: CallStatus shows no call after the leave");
+        const auto conns = f.ws.Conns();
+        if (conns.size() == connIndex + 1) {
+            // Not CheckTornDown: it wants four frames, and the three
+            // refused offers are on the wire between the room join and
+            // the leave.
+            const std::string wire = WireTypes(conns[connIndex]);
+            check(wire ==
+                      " hello; room; message; message; message; internal; bye;",
+                  "refused: the wire is hello, room, three refused offers, "
+                  "in-call 0, bye — got" + wire);
+        }
+    }
+}
+
 int main() {
     {
         Fixture f;
@@ -1663,6 +1909,9 @@ int main() {
     ScenarioRelayPairPerJoin();
     // #361: the pair the offer handler hands the media stack.
     ScenarioRelayPairReachesSubscription();
+
+    // #338: the hub will not have the seat's publisher, on its own fixture.
+    ScenarioSayOfferRefused();
 
     if (failures > 0) {
         std::cout << "CALL ADAPTER JOIN TESTS FAILED (" << failures << ")\n";

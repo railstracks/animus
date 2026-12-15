@@ -123,11 +123,22 @@ public:
 
     /// Relay a protocol message envelope to a specific session
     /// (offer/answer/candidate/…). Returns false if not Joined.
-    bool SendToSession(const std::string& session_id, const Json::Value& data);
+    /// `request_id`, when given, receives the client message id the
+    /// envelope went out under: the hub tags every error frame with the
+    /// id of the request it refuses (#338).
+    bool SendToSession(const std::string& session_id, const Json::Value& data,
+                       std::string* request_id = nullptr);
 
     /// Convenience: requestoffer to a publishing session (listen-only
     /// entry, per Phase 0 leg 2). Returns false if not Joined.
     bool RequestOffer(const std::string& session_id);
+
+    /// The publisher's counterpart (#338): ask the hub to build the
+    /// subscriber for our publisher on the listener's side and offer
+    /// to it (`sendoffer`). No SDP travels — the media server offers.
+    /// Returns false if not Joined.
+    bool SendOffer(const std::string& session_id,
+                   std::string* request_id = nullptr);
 
     /// Replace the hello-v2 token at runtime (adapter refreshes it on
     /// expiry; the next hello attempt uses the new value). Thread-safe;
@@ -180,6 +191,32 @@ public:
     static std::string BuildSessionMessage(const std::string& to_session,
                                            const Json::Value& data,
                                            const std::string& id);
+
+    // ---- publisher-side data nodes (#338); no network, unit-tested ----
+
+    /// The seat's own offer, addressed to its own session: the hub turns
+    /// it into the seat's publisher and answers with the media server's
+    /// SDP. `sid` is the seat's to choose — the publisher keeps it, and
+    /// every later candidate and answer must repeat it.
+    static Json::Value BuildPublisherOfferData(const std::string& sdp,
+                                               const std::string& sid);
+
+    /// The seat's answer to a re-offer from the media server, addressed
+    /// to its own session the same way.
+    static Json::Value BuildPublisherAnswerData(const std::string& sdp,
+                                                const std::string& sid);
+
+    /// A `sendoffer` to a listener: a stream type and nothing else. The
+    /// hub builds the subscriber on the listener's side, and the media
+    /// server offers to it from the seat's session.
+    static Json::Value BuildSendOfferData();
+
+    /// A trickle candidate for the seat's own publisher, addressed to its
+    /// own session the same way. `envelope` is a SignalingWire.h
+    /// CandidateEnvelope; the end-of-candidates marker is the same envelope
+    /// with an empty candidate string.
+    static Json::Value BuildPublisherCandidateData(
+        const std::string& sid, const Json::Value& envelope);
 
     /// Exponential backoff for reconnect attempt n (0-based):
     /// base * 2^n, clamped to max. Attempt < 0 yields base.

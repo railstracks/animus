@@ -6,6 +6,9 @@
 #include "animus_kernel/ConnectionSupervisor.h"
 
 #include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <map>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -422,6 +425,13 @@ public:
     bool LeaveCall(std::string* error) override;
     Json::Value CallStatus() const override;
 
+    /// Speak `text` in the live call (#338): TTS → Opus → the seat's
+    /// publisher. Blocks until the phrase has been sent and has played
+    /// out — nothing is queued, by design. False + *error on every
+    /// failure, never a silent no-op: not in a call, no TTS configured,
+    /// TTS error, audio track not up, call ended mid-phrase.
+    bool SayCall(const std::string& text, std::string* error) override;
+
     /// Ring/invite hook: evaluate the join policy (decision 2) for an
     /// inbound invite and auto-join only when it allows. The invite event
     /// source (nextcloud poller's call-activity dispatch) calls this.
@@ -441,10 +451,50 @@ public:
                                             bool fromOwner);
 
     /// Config shape check for channel type "calls" (offline-testable).
-    /// stt_url/stun/turn are optional (media-less listen probes work;
-    /// media needs them).
+    /// stt_url/tts_url/stun/turn are optional (media-less listen probes
+    /// work; media needs them).
     static bool ValidateConfigShape(const Json::Value& config,
                                     std::string* error);
+
+    // --- `say` and the publish leg (#338) — pure, unit-tested ---
+
+    /// Phrase cap, in characters (the voice-note lane's is 300). A
+    /// backstop: 256 characters is roughly 17–21 s of speech.
+    static constexpr size_t kSayCapChars = 256;
+
+    /// Why `say` cannot run, or "" when it can: the whole preflight,
+    /// decided before any request leaves the seat.
+    static std::string SayPreflight(const std::string& text, bool inCall,
+                                    bool ttsConfigured);
+
+    /// Where a signaling `message` frame goes, by sender and data type.
+    /// The hub speaks for the seat's own publisher under the seat's own
+    /// session id, so "from self" is another lane — not an echo.
+    enum class FrameRoute {
+        Ignore,             // nothing for the seat to do with it
+        SubscribeOffer,     // the media server offers a publisher's feed
+        SubscribeCandidate, // its candidates for that subscription
+        PublisherAnswer,    // the answer to the seat's own offer
+        PublisherCandidate, // the seat's publisher's candidates
+        PublisherReOffer,   // the media server re-offers to that publisher
+    };
+    static FrameRoute RouteFrame(bool fromSelf, const std::string& dataType);
+
+    /// The seat's publisher, in order. It exists on the hub only once the
+    /// hub has answered the seat's offer.
+    enum class PublisherStage { None, Offering, Answered, Ready, Failed };
+    static const char* PublisherStageName(PublisherStage s);
+    /// Why a locally gathered candidate may not go out yet: the hub takes
+    /// a candidate for the seat's publisher only once it has handled the
+    /// seat's offer, and gathering can outrun that offer on the wire (the
+    /// hub answers an early one client_not_found). The hub's answer to the
+    /// offer is the proof the publisher exists, so candidates wait for it.
+    static bool CandidateMayGo(PublisherStage stage);
+
+    /// The response instruction every call utterance carries: how an
+    /// answer reaches the room. Plain text is heard by no one.
+    static std::string VoiceReplyInstruction(bool canSpeak,
+                                             const std::string& platformId);
 
 private:
     ChannelContext& m_ctx;
@@ -472,10 +522,50 @@ private:
                        size_t len);
     // Both take the call context the pipeline captured at build time: the
     // leave-time flush runs after the adapter's media state is detached.
-    void OnUtterance(const calls::Utterance& u, const std::string& room);
+    void OnUtterance(const calls::Utterance& u, const std::string& room,
+                     const std::string& replyInstructions);
     std::string TranscribePcm16k(const std::vector<int16_t>& pcm,
                                  const std::string& sttUrl);
     void TearDownMedia();
+
+    // --- #338: the publish leg and `say` ---
+    // The hub's error frames name the request they refuse by id.
+    void HandleHubError(const Json::Value& frame);
+    void HandlePublisherAnswer(const Json::Value& data);
+    void HandlePublisherReOffer(const Json::Value& data);
+    void HandlePublisherCandidate(const Json::Value& data);
+    void ApplyPublisherCandidate(const std::string& candidate,
+                                 const std::string& mid);
+    // One signaling frame to the seat's own publisher, addressed to the
+    // seat itself. `what` names the request, in the words an error frame
+    // refusing it should use.
+    bool SendToPublisher(const Json::Value& data, const std::string& what);
+    // A locally gathered candidate for the publisher: sent when the hub
+    // can take it, held until then.
+    void SendPublisherCandidate(const Json::Value& data,
+                                const std::string& what);
+    // Stage change for the call's publisher; wakes whoever waits on it.
+    void SetPublisherStage(PublisherStage stage, const std::string& failure);
+    // sendoffer to every in-call listener that has not had one (the
+    // publisher's counterpart of RequestOffersFromInCall).
+    void NotifyListeners();
+    // True when the call has a publisher, building one when it has none.
+    // Never fails a join: `say` is where a publisher that will not come
+    // up is reported.
+    bool EnsurePublisher(std::string* error);
+    // Blocks (bounded) until the publisher's transport is up.
+    bool WaitForPublisher(std::string* error);
+    bool SendVoiceFrame(const std::vector<uint8_t>& packet);
+    bool CallLive() const;
+
+    std::mutex m_publishMutex;        // one publisher build at a time
+    // Waited on m_mutex; a publisher stage change or the call ending
+    // wakes it.
+    std::condition_variable m_pubCv;
+    std::atomic<bool> m_saying{false}; // one phrase at a time; none queued
+    // Signaling request id -> what it asked for, so a hub error frame can
+    // say which request it refused. Under m_mutex; diagnostics only.
+    std::map<std::string, std::string> m_requestTags;
 };
 #endif // ANIMUS_WITH_CALLS
 

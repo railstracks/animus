@@ -7,6 +7,7 @@
 #include "animus_kernel/ChannelAdapters.h"
 #include "animus_kernel/ChannelState.h"
 #include "animus_kernel/calls/SignalingWire.h"
+#include "animus_kernel/calls/SignalingClient.h"
 
 #include <json/json.h>
 
@@ -107,6 +108,24 @@ int main() {
         withKnobs["allow_interjection"] = "true";
         check(CallAdapter::ValidateConfigShape(withKnobs, &err),
               "config shape: queueing knobs (framework keys) accepted");
+
+        // #338: tts_url opts the seat into speaking; tts_voice names the
+        // voice. Optional, and known.
+        Json::Value withTts = good;
+        withTts["tts_url"] = "http://tts:5000";
+        withTts["tts_voice"] = "en_US-lessac-medium";
+        check(CallAdapter::ValidateConfigShape(withTts, &err),
+              "config shape: tts_url + tts_voice (#338) accepted");
+        Json::Value voiceOnly = good;
+        voiceOnly["tts_voice"] = "en_US-lessac-medium";
+        check(CallAdapter::ValidateConfigShape(voiceOnly, &err),
+              "config shape: tts_voice alone is accepted");
+        Json::Value ttsTypo = good;
+        ttsTypo["tts_voice"] = "en_US-lessac-medium";
+        ttsTypo["tts_url"] = "http://tts:5000";
+        ttsTypo["tts_voices"] = "x";
+        check(!CallAdapter::ValidateConfigShape(ttsTypo, &err),
+              "config shape: a typo beside the tts keys is still rejected");
     }
 
     // --- SignalingWire: the trickle-candidate shapes that blocked runs
@@ -471,6 +490,146 @@ int main() {
                       .empty(),
                   "relay servers: no pair gives no entry");
         }
+    }
+
+    // --- #338 `say` preflight: the refusals, in the order a caller meets
+    // them, and the cap counted in characters
+    {
+        check(CallAdapter::SayPreflight("hello", false, true) ==
+                  "not in a call (call.join first)",
+              "say preflight: outside a call is refused first");
+        check(CallAdapter::SayPreflight("hello", true, false).find(
+                  "no tts_url") != std::string::npos,
+              "say preflight: a channel without tts_url cannot speak");
+        check(CallAdapter::SayPreflight("  \t\n", true, true) ==
+                  "say needs text",
+              "say preflight: whitespace alone is no phrase");
+        std::string twoByte; // U+00E9 is 0xC3 0xA9 in UTF-8
+        for (size_t i = 0; i < CallAdapter::kSayCapChars; ++i)
+            twoByte += "\xc3\xa9";
+        check(twoByte.size() == 2 * CallAdapter::kSayCapChars,
+              "fixture: 256 characters are 512 bytes");
+        check(CallAdapter::SayPreflight(twoByte, true, true).empty(),
+              "say preflight: 256 two-byte characters fit the cap");
+        check(CallAdapter::SayPreflight(twoByte + "\xc3\xa9", true, true)
+                  .find("257 characters") != std::string::npos,
+              "say preflight: 257 characters are refused by count, not bytes");
+        std::string fourByte; // U+1F642 is four bytes in UTF-8
+        for (size_t i = 0; i < CallAdapter::kSayCapChars; ++i)
+            fourByte += "\xf0\x9f\x99\x82";
+        check(CallAdapter::SayPreflight(fourByte, true, true).empty(),
+              "say preflight: 256 four-byte characters fit the cap");
+        check(CallAdapter::SayPreflight("hello", true, true).empty(),
+              "say preflight: a short phrase in a call passes");
+    }
+
+    // --- #338 frame routing: the seat's own session id carries two lanes
+    {
+        using FR = CallAdapter::FrameRoute;
+        check(CallAdapter::RouteFrame(false, "offer") == FR::SubscribeOffer,
+              "route: another session's offer is a subscription");
+        check(CallAdapter::RouteFrame(true, "offer") == FR::PublisherReOffer,
+              "route: the seat's own offer type is the media server "
+              "re-offering to its publisher");
+        check(CallAdapter::RouteFrame(false, "candidate") ==
+                  FR::SubscribeCandidate,
+              "route: another session's candidate belongs to that subscription");
+        check(CallAdapter::RouteFrame(true, "candidate") ==
+                  FR::PublisherCandidate,
+              "route: the seat's own candidate is its publisher's");
+        check(CallAdapter::RouteFrame(true, "answer") == FR::PublisherAnswer,
+              "route: the hub's answer to the seat's offer arrives from self");
+        check(CallAdapter::RouteFrame(false, "answer") == FR::Ignore,
+              "route: an inbound answer for a subscription is not acted on");
+        check(CallAdapter::RouteFrame(true, "sendoffer") == FR::Ignore,
+              "route: sendoffer only ever goes out");
+        check(CallAdapter::RouteFrame(false, "mute") == FR::Ignore,
+              "route: room events are not for the publish leg");
+        check(CallAdapter::RouteFrame(true, "") == FR::Ignore,
+              "route: no type is nothing to do");
+    }
+
+    // --- #338 publisher stage: the hub's answer is the proof the publisher
+    // exists on the hub
+    {
+        using PS = CallAdapter::PublisherStage;
+        check(!CallAdapter::CandidateMayGo(PS::None) &&
+                  !CallAdapter::CandidateMayGo(PS::Offering) &&
+                  CallAdapter::CandidateMayGo(PS::Answered) &&
+                  CallAdapter::CandidateMayGo(PS::Ready) &&
+                  !CallAdapter::CandidateMayGo(PS::Failed),
+              "candidates: held until the hub answered, then free; never "
+              "from a dead publisher");
+        check(std::string(CallAdapter::PublisherStageName(PS::None)) == "none" &&
+                  std::string(CallAdapter::PublisherStageName(PS::Ready)) ==
+                      "ready" &&
+                  std::string(CallAdapter::PublisherStageName(PS::Failed)) ==
+                      "failed",
+              "stage names: the words `call status` reports");
+    }
+
+    // --- #338 voice reply instruction
+    {
+        const std::string can =
+            CallAdapter::VoiceReplyInstruction(true, "talk");
+        check(can.find("action \"say\"") != std::string::npos &&
+                  can.find("platform_id \"talk\"") != std::string::npos &&
+                  can.find("256") != std::string::npos &&
+                  can.find("heard by no one") != std::string::npos,
+              "reply instruction: a seat that can speak is told how");
+        const std::string cannot =
+            CallAdapter::VoiceReplyInstruction(false, "talk");
+        check(cannot.find("cannot speak") != std::string::npos &&
+                  cannot.find("\"talk\"") != std::string::npos &&
+                  cannot.find("reaches nobody") != std::string::npos &&
+                  cannot.find("action \"say\"") == std::string::npos,
+              "reply instruction: a seat that cannot speak is not pointed at "
+              "`say`");
+    }
+
+    // --- #338 the publish leg on the wire, in the shape the hub consumes
+    {
+        namespace calls = animus::kernel::calls;
+        const std::string sid = "animus-1a2b3c-4d5e6f";
+        const Json::Value offer =
+            calls::SignalingClient::BuildPublisherOfferData("v=0\r\no=- offer", sid);
+        check(offer["type"] == "offer" && offer["roomType"] == "video" &&
+                  offer["sid"].asString() == sid &&
+                  offer["payload"]["type"] == "offer" &&
+                  offer["payload"]["sdp"] == "v=0\r\no=- offer",
+              "wire: a publisher offer carries type, roomType, sid and its SDP "
+              "under payload");
+        check(!offer.isMember("to"),
+              "wire: the recipient belongs to the envelope, never the data");
+        const Json::Value answer = calls::SignalingClient::BuildPublisherAnswerData(
+            "v=0\r\no=- answer", sid);
+        check(answer["type"] == "answer" &&
+                  answer["roomType"] == "video" &&
+                  answer["sid"].asString() == sid &&
+                  answer["payload"]["sdp"] == "v=0\r\no=- answer",
+              "wire: the answer to the media server's re-offer repeats the sid");
+        const Json::Value send = calls::SignalingClient::BuildSendOfferData();
+        check(send["type"] == "sendoffer" && send["roomType"] == "video" &&
+                  send.getMemberNames().size() == 2,
+              "wire: sendoffer names a room type and nothing else");
+        const Json::Value envelope = calls::CandidateEnvelope(
+            "candidate:1 1 udp 192.0.2.1 5000 typ host", "0", 0);
+        const Json::Value cand =
+            calls::SignalingClient::BuildPublisherCandidateData(sid, envelope);
+        check(cand["type"] == "candidate" && cand["roomType"] == "video" &&
+                  cand["sid"].asString() == sid &&
+                  cand["payload"]["type"] == "candidate" &&
+                  cand["payload"]["candidate"] == envelope,
+              "wire: a publisher candidate rides under payload.candidate, sid "
+              "repeated");
+        const Json::Value end =
+            calls::SignalingClient::BuildPublisherCandidateData(
+                sid, calls::EndOfCandidatesEnvelope());
+        check(end["payload"]["candidate"].isObject() &&
+                  end["payload"]["candidate"]["candidate"] == "" &&
+                  !end["payload"]["candidate"].isMember("sdpMid") &&
+                  !end["payload"]["candidate"].isMember("sdpMLineIndex"),
+              "wire: end-of-candidates is the empty candidate in the same envelope");
     }
 
     if (failures > 0) {

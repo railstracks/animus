@@ -96,7 +96,7 @@ void ChannelsTool::RegisterCallsPlugin() {
     CompositePlugin cp;
     cp.id = "calls";
     cp.name = "Nextcloud Talk calls";
-    cp.capabilities = {"join", "leave", "status"};
+    cp.capabilities = {"join", "leave", "status", "say"};
 
     ToolParameter room;
     room.name = "room";
@@ -107,6 +107,15 @@ void ChannelsTool::RegisterCallsPlugin() {
     cp.actionSchemas["join"] = {room};
     cp.actionSchemas["leave"] = {};
     cp.actionSchemas["status"] = {};
+
+    // #338: the publish leg. One phrase; spoken in full or not at all.
+    ToolParameter text;
+    text.name = "text";
+    text.type = "string";
+    text.description = "What to say into the call. One phrase, at most 256 "
+                       "characters. Blocks until it has been spoken.";
+    text.required = true;
+    cp.actionSchemas["say"] = {text};
 
     // Handler reads m_channelManager at CALL time (wired in Initialize,
     // after the ctor).
@@ -147,6 +156,15 @@ void ChannelsTool::RegisterCallsPlugin() {
             result.success = status.get("in_call", false).asBool()
                 ? true : !status.empty();
             result.output = ResultToJsonString(status);
+        } else if (action == "say") {
+            // #338: blocks for the publisher, the synthesis and the
+            // playback. True only when every frame of the phrase went
+            // out; a refusal says why in err.
+            const std::string text = GetStringField(args, "text");
+            result.success = m_channelManager->SayCall(instance, text, &err);
+            result.output = result.success
+                ? "Said into the call: " + text
+                : "";
         } else {
             result.success = false;
             result.error = "unknown calls action: " + action;
