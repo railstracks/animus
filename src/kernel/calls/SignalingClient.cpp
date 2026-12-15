@@ -317,7 +317,10 @@ struct SignalingClient::Impl {
     drogon::WebSocketClientPtr ws;
     drogon::WebSocketConnectionPtr conn;
     int reconnect_attempt = 0;
-    uint64_t next_id = 1;
+    // Message ids for request/response pairing. Atomic: the adapter asks
+    // for the id of a message it sends from its own threads (#338), while
+    // the loop thread keeps minting ids for hellos and joins.
+    std::atomic<uint64_t> next_id{1};
     bool join_acked = false;
     FrameCallback frame_cb;
     StateChangedCallback state_cb;
@@ -647,12 +650,17 @@ bool SignalingClient::SetInCall(int flags) {
 }
 
 bool SignalingClient::SendToSession(const std::string& session_id,
-                                    const Json::Value& data) {
+                                    const Json::Value& data,
+                                    std::string* request_id) {
     if (impl_->state.load() != State::Joined) return false;
     trantor::EventLoop* loop = impl_->loop;
     if (!loop) return false;
-    loop->queueInLoop([this, session_id, data] {
-        impl_->SendText(BuildSessionMessage(session_id, data, impl_->NewId()));
+    // Minted here, not on the loop: the caller learns the id before the
+    // message leaves, so an error frame can be paired with its request.
+    const std::string id = impl_->NewId();
+    if (request_id) *request_id = id;
+    loop->queueInLoop([this, session_id, data, id] {
+        impl_->SendText(BuildSessionMessage(session_id, data, id));
     });
     return true;
 }
@@ -662,6 +670,51 @@ bool SignalingClient::RequestOffer(const std::string& session_id) {
     data["type"] = "requestoffer";
     data["roomType"] = "video";
     return SendToSession(session_id, data);
+}
+
+bool SignalingClient::SendOffer(const std::string& session_id,
+                                std::string* request_id) {
+    return SendToSession(session_id, BuildSendOfferData(), request_id);
+}
+
+Json::Value SignalingClient::BuildPublisherOfferData(const std::string& sdp,
+                                                     const std::string& sid) {
+    Json::Value data;
+    data["type"] = "offer";
+    data["roomType"] = "video";
+    data["sid"] = sid;
+    data["payload"]["type"] = "offer";
+    data["payload"]["sdp"] = sdp;
+    return data;
+}
+
+Json::Value SignalingClient::BuildPublisherAnswerData(const std::string& sdp,
+                                                      const std::string& sid) {
+    Json::Value data;
+    data["type"] = "answer";
+    data["roomType"] = "video";
+    data["sid"] = sid;
+    data["payload"]["type"] = "answer";
+    data["payload"]["sdp"] = sdp;
+    return data;
+}
+
+Json::Value SignalingClient::BuildSendOfferData() {
+    Json::Value data;
+    data["type"] = "sendoffer";
+    data["roomType"] = "video";
+    return data;
+}
+
+Json::Value SignalingClient::BuildPublisherCandidateData(
+    const std::string& sid, const Json::Value& envelope) {
+    Json::Value data;
+    data["type"] = "candidate";
+    data["roomType"] = "video";
+    data["sid"] = sid;
+    data["payload"]["type"] = "candidate";
+    data["payload"]["candidate"] = envelope;
+    return data;
 }
 
 void SignalingClient::SetFrameCallback(FrameCallback cb) {

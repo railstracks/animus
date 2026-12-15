@@ -124,6 +124,72 @@ webrtc VAD → bounded segmentation → chunked whisper_stt):
 - Latency: 0.61–0.87 s per ≤15 s chunk → utterance events land ~2 s after
   speech ends (1.2 s end-silence + STT). Phase 1 cadence budget holds.
 
+## Publish leg — the seat speaks (`say`, #338; built Dec 2026, gated offline, not yet heard live)
+
+The legs above bring speech in. The publish leg is the seat's own audio going
+out: one publisher peer connection per seat, offered to the seat's own
+session so the hub hands it to the media server, carrying text-to-speech.
+It is built and gated offline against a loopback fake hub. **It has not yet
+been heard in a live call** — read every line below as implemented, not
+proven.
+
+**Config.** Two `calls` keys: `tts_url` (the TTS package's base URL) and the
+optional `tts_voice` (default `en_US-lessac-medium`). A channel with
+`tts_url` can speak; one without it listens only. The `status` action
+reports `can_say`, the `publisher` stage, and `publisher_error` once the
+stage has failed.
+
+**Stages.** `none → offering → answered → ready`, or `failed`. The publisher
+is built when the seat joins; a build that fails there is a warning, and the
+join itself never fails on it. A publisher that has died is rebuilt by the
+next `say`. Trickle candidates are held until the hub has answered the offer
+(a candidate sent first is refused `client_not_found`). `ready` means the
+publisher's transport connected. `failed` carries its cause.
+
+**The hub's words are the seat's error.** Every publish-leg request is
+tagged with its request id in the same lock hold as its send, and the hub's
+error frame carries that id back. A refused offer fails the publisher as
+`the hub refused the seat's offer (<code>: <message>)`; a refused answer
+fails it likewise; a refused candidate fails it unless the code is
+`processing_failed` (the media server's to log). An error the seat cannot
+tie to a request of its own is logged and dropped. The move to `offering`
+is made before the offer is sent, so a refusal can never be overwritten by
+a later stage move.
+
+**`say`.** The `channels` tool's `say` action takes one `text`: a single
+phrase of at most 256 characters, counted as UTF-8 characters. A longer
+phrase is refused with the instruction to compose in shorter phrases, never
+sliced. It blocks for the length of the phrase and queues nothing — a second
+`say` while one is speaking is refused. The order is fixed, and whichever
+step fails is the error the caller gets:
+
+1. **Preflight** — not in a call, no `tts_url`, blank text, over the cap.
+2. **The publisher** — brought up if needed, then waited on for up to 20 s.
+   A failed publisher returns at once with its cause, before any text is
+   synthesized.
+3. **TTS** — `POST {tts_url}/synthesize` with `{text, voice}` through the
+   kernel's shared HTTP client. Anything but 200, or a body without a
+   RIFF/WAVE header, is an error, and nothing is said.
+4. **Play** — resampled to 48 kHz mono, cut into 20 ms frames, encoded with
+   Opus in VOIP mode, and sent one frame at a time (960 RTP ticks each). The
+   call ending mid-phrase aborts the play.
+
+A phrase that was not spoken is never reported as spoken.
+
+**Reply discipline.** For a call utterance the seat's reply instruction
+names `say`; plain text is heard by no one in a call (#328). A seat without
+`tts_url` is told it cannot speak, and that a written reply reaches nobody.
+
+**Offline gates (loopback fake hub, and unit checks).** A hub that refuses
+the seat's offer: `say` fails at once by name, nothing reaches TTS, a later
+`say` is a fresh attempt with the same answer, and the log shows
+`offering -> failed` with the hub's words. The wire shapes of the offer, the
+answer and a candidate. The preflight refusals, the cap, the candidate hold
+rule, and both reply instructions.
+
+**Not in this leg.** A minimum interval between phrases, and
+`audio.cancel()` — with no playback queue, leaving the call is the stop.
+
 ## Phases
 
 - **Phase 0 — spike (throwaway client, no kernel changes).** Exit: solo

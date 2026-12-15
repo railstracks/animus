@@ -199,6 +199,14 @@ public:
     /// the channel is not a calls adapter or the join fails.
     bool JoinCall(const std::string& channelName, const std::string& roomToken,
                   std::string* error);
+    /// #338: speak `text` into the live call on the named calls channel
+    /// (text-to-speech, published to the room). Blocks for the publisher
+    /// (up to ~20 s), the synthesis and the playback of the phrase; one
+    /// phrase at a time, none queued. False + *error when nothing was
+    /// said — a phrase that was not fully spoken is never reported as
+    /// spoken.
+    bool SayCall(const std::string& channelName, const std::string& text,
+                 std::string* error);
     /// Leave the live call on the named calls channel.
     bool LeaveCall(const std::string& channelName, std::string* error);
     /// Live call truth (JSON) for the named calls channel; empty object

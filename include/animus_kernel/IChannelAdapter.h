@@ -141,6 +141,17 @@ public:
         return Json::Value(Json::objectValue);
     }
 
+    /// Speak in the live call (#338): text -> speech -> the room's audio.
+    /// Blocks until the phrase has played out; nothing is queued. Returns
+    /// false with *error set when the adapter has no calls surface or the
+    /// phrase could not be spoken — a phrase that is not spoken is never
+    /// reported as spoken.
+    virtual bool SayCall(const std::string& text, std::string* error) {
+        (void)text;
+        if (error) *error = "calls not supported on this adapter";
+        return false;
+    }
+
     /// Check if the connector is currently connected/active.
     virtual bool IsConnected() const = 0;
 

@@ -16,6 +16,7 @@
 #include "animus_kernel/ChannelState.h"
 #include "animus_kernel/Log.h"
 #include "animus_kernel/calls/AudioInPipeline.h"
+#include "animus_kernel/calls/AudioOutPipeline.h"
 #include "animus_kernel/calls/SignalingClient.h"
 #include "animus_kernel/calls/SignalingWire.h"
 #include "animus_kernel/tools/HttpClient.h"
@@ -24,7 +25,9 @@
 #include <fvad.h>
 #include <opus.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <condition_variable>
@@ -32,8 +35,10 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <random>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -175,6 +180,9 @@ bool CallAdapter::ValidateConfigShape(const Json::Value& config,
     static const std::set<std::string> kCallsKeys = {
         "nextcloud_url", "username", "app_password", "owner_users",
         "join_policy", "agent_id", "stt_url", "stun_server",
+        // #338: the speak lane. A service URL and a voice name —
+        // plain config, neither secret.
+        "tts_url", "tts_voice",
         "turn_server", "turn_user", "turn_password",
         // Internal-lane fields (spike leg2): auth_mode "internal"
         // bypasses OCS mint/REST join and HMAC-hellos directly.
@@ -242,6 +250,7 @@ void CallAdapter::Stop() {
         std::lock_guard<std::mutex> lock(m_mutex);
         client = std::move(m_client);
         m_activeRoom.clear();
+        m_pubCv.notify_all(); // a `say` waiting on the publisher stops here
     }
     if (client) client->Close(); // graceful bye, joins worker
 }
@@ -310,6 +319,132 @@ const char* JsonTypeName(Json::ValueType t) {
         case Json::objectValue: return "object";
     }
     return "?";
+}
+
+// The ICE configuration every peer connection of a call is built with:
+// the channel's STUN server and the relay pair this call holds. `peer`
+// names what is being built, for the two log lines. Callers hold
+// m_mutex: the pair lives on the media state.
+rtc::Configuration CallRtcConfig(const Json::Value& config,
+                                 const calls::RelayCredentials& pair,
+                                 const std::string& peer,
+                                 std::string* relaySource) {
+    rtc::Configuration rtcCfg;
+    *relaySource = std::string();
+    const std::string stun = GetString(config, "stun_server");
+    if (!stun.empty()) {
+        rtcCfg.iceServers.emplace_back(stun);
+    }
+    const std::string turn = GetString(config, "turn_server");
+    if (turn.empty()) return rtcCfg;
+    const auto [host, service] = RelayHostAndService(turn);
+    // #361: the pair for THIS call — minted by Talk at the join, else the
+    // config pair — lives on the media state, never in the config.
+    // JoinCall lets no call start without a complete pair when
+    // turn_server is set, and the frame handlers that lead here are
+    // registered by JoinCall alone; this check is the last line of
+    // defence, because libnice segfaults on an empty relay password.
+    // Keep it if another way into a room is ever added.
+    //
+    // Leg-2's proven shape: BOTH relay transports. UDP relay preferred;
+    // TCP carries media when server→host UDP is filtered (run-9 ICE
+    // failure shape — both sides Failed with no working candidate pair).
+    // The list is empty for an incomplete pair.
+    const std::vector<calls::RelayIceServer> relays =
+        calls::RelayIceServers(host, service, pair);
+    if (relays.empty()) {
+        ALOG_ERROR("calls", "Relay "
+                    << host << " is configured but this call holds "
+                       "no complete relay pair — the "
+                    << peer << " is built WITHOUT the relay (an empty relay "
+                       "password would crash the daemon inside libnice)");
+        return rtcCfg;
+    }
+    for (const auto& relay : relays) {
+        rtcCfg.iceServers.emplace_back(
+            relay.host, relay.service, relay.user, relay.password,
+            relay.tcp ? rtc::IceServer::RelayType::TurnTcp
+                      : rtc::IceServer::RelayType::TurnUdp);
+    }
+    *relaySource = pair.source == calls::RelayCredentialSource::Talk
+                       ? "minted by Talk for this call"
+                       : "from the channel config";
+    return rtcCfg;
+}
+
+// ---- #338: the publish leg ----
+
+constexpr uint8_t kOpusPayloadType = 111; // Talk's own, from the offer
+constexpr uint32_t kOpusClockRate = 48000;
+// One 20 ms Opus frame at 48 kHz: the RTP clock advances by this per
+// frame sent, cumulatively, so the receiver sees one steady timeline
+// across a whole phrase.
+constexpr uint32_t kRtpTicksPerFrame = 960;
+// How long `say` waits for the audio track to come up: one offer round
+// trip through the hub and the media server, then ICE and DTLS.
+constexpr int kPublisherWaitS = 20;
+
+// One random value in [1, 2^31): an SSRC that is neither zero nor
+// guessable.
+uint32_t Random31() {
+    static thread_local std::mt19937 rng{std::random_device{}()};
+    return std::uniform_int_distribution<uint32_t>(1u, 0x7fffffffu)(rng);
+}
+
+// Characters, not bytes: the phrase cap is about how long the seat holds
+// the floor, and a character is what gets spoken.
+size_t Utf8Length(const std::string& s) {
+    size_t n = 0;
+    for (const char c : s) {
+        if ((static_cast<unsigned char>(c) & 0xc0) != 0x80) ++n;
+    }
+    return n;
+}
+
+std::string TrimCopy(const std::string& s) {
+    size_t b = 0;
+    size_t e = s.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+double SteadyNow() {
+    return std::chrono::duration<double>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+void SteadySleepUntil(double untilS) {
+    const auto target = std::chrono::steady_clock::time_point(
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(untilS)));
+    // sleep_until can return early; the clock decides when we are done.
+    while (std::chrono::steady_clock::now() < target) {
+        std::this_thread::sleep_until(target);
+    }
+}
+
+const char* DirectionName(rtc::Description::Direction d) {
+    switch (d) {
+        case rtc::Description::Direction::SendOnly: return "sendonly";
+        case rtc::Description::Direction::RecvOnly: return "recvonly";
+        case rtc::Description::Direction::SendRecv: return "sendrecv";
+        case rtc::Description::Direction::Inactive: return "inactive";
+    }
+    return "?";
+}
+
+// Whether the library would put a frame from this track on the wire.
+// `say` checks it on every frame: the library drops a frame without a
+// word once the negotiated direction stops accepting audio, and a phrase
+// reported as spoken that never left the seat is the one failure this
+// lane refuses.
+bool TrackCanSend(const rtc::Description::Media& desc) {
+    const rtc::Description::Direction dir = desc.direction();
+    return !desc.isRemoved() &&
+           dir != rtc::Description::Direction::RecvOnly &&
+           dir != rtc::Description::Direction::Inactive;
 }
 
 // Live-gate observability for the audio-in path (#337). Run 19 was the
@@ -489,6 +624,29 @@ struct CallAdapter::MediaState {
     // minted by Talk for this join, else the config pair. It lives here,
     // for the call only: never in the config, never in a log line.
     calls::RelayCredentials relay;
+
+    // #338: the seat's own publisher — one send-only audio track to the
+    // media server, built at join when the channel can speak and rebuilt
+    // by `say` whenever it died. One per call; absent until first built.
+    struct Out {
+        std::shared_ptr<rtc::PeerConnection> pc;
+        std::shared_ptr<rtc::Track> track;
+        std::shared_ptr<rtc::RtpPacketizationConfig> rtp; // SSRC + RTP clock
+        std::shared_ptr<rtc::MediaHandler> packetizer;    // keeps the chain alive
+        std::string sid;        // ours to choose; repeated on every frame
+        std::string localSdp;   // our offer: locates a candidate's m-line
+        std::string reOfferSdp; // replay guard for the media server's re-offers
+        std::chrono::steady_clock::time_point builtAt{};
+        uint64_t framesSent = 0; // RTP timestamp = start + framesSent * 960
+        // Locally gathered before the hub had answered the offer. The hub
+        // refuses a candidate for a publisher it has not built yet
+        // (client_not_found), so these go out only after the answer.
+        std::vector<std::pair<Json::Value, std::string>> held;
+    };
+    std::unique_ptr<Out> out;
+    PublisherStage stage = PublisherStage::None;
+    std::string stageFailure;          // set when the stage is Failed
+    std::set<std::string> notified;    // listeners already sent a sendoffer
 };
 
 bool CallAdapter::JoinCall(const std::string& roomToken, std::string* error) {
@@ -820,6 +978,22 @@ bool CallAdapter::JoinCall(const std::string& roomToken, std::string* error) {
     RequestOffersFromInCall();
     ALOG_INFO("calls", "Call joined: " << roomToken << " (seat "
               << GetString(m_config, "username", "?") << ")");
+    // #338: a seat that can speak builds its publisher now, so the
+    // room's listeners are subscribed before the first word. This never
+    // fails the join: `say` is where a publisher that will not come up
+    // is reported.
+    {
+        std::string ttsUrl;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            ttsUrl = GetString(m_config, "tts_url");
+        }
+        if (!ttsUrl.empty()) {
+            std::string why;
+            if (!EnsurePublisher(&why))
+                ALOG_WARNING("calls", "Publisher not started at join: " << why);
+        }
+    }
     return true;
 }
 
@@ -833,6 +1007,7 @@ bool CallAdapter::LeaveCall(std::string* error) {
         }
         client = std::move(m_client);
         m_activeRoom.clear();
+        m_pubCv.notify_all(); // a `say` waiting on the publisher stops here
     }
     TearDownMedia(); // flush pipelines first — trailing speech emits
     client->SetInCall(0);
@@ -858,7 +1033,16 @@ Json::Value CallAdapter::CallStatus() const {
             ps.append(pj);
         }
         out["participants"] = ps;
+        // #338: where the seat's own audio stands, in the stage names
+        // `say` reports.
+        if (m_media) {
+            out["publisher"] = PublisherStageName(m_media->stage);
+            if (m_media->stage == PublisherStage::Failed &&
+                !m_media->stageFailure.empty())
+                out["publisher_error"] = m_media->stageFailure;
+        }
     }
+    out["can_say"] = !GetString(m_config, "tts_url").empty();
     return out;
 }
 
@@ -903,6 +1087,13 @@ void CallAdapter::HandleSignalFrame(const Json::Value& frame) {
         // Participants changed under us (publisher joined/toggled after
         // our join snapshot): re-request offers from in-call seats.
         RequestOffersFromInCall();
+        // #338: and a publisher that is up tells whoever is new.
+        NotifyListeners();
+        return;
+    }
+    if (type == "error") {
+        // The hub's refusal of a request, named by its id.
+        HandleHubError(frame);
         return;
     }
     if (type != "message") return; // offers/candidates arrive as messages
@@ -911,10 +1102,33 @@ void CallAdapter::HandleSignalFrame(const Json::Value& frame) {
     const std::string senderSid = sidNode.isString() ? sidNode.asString() : "";
     const Json::Value& data = msg["data"];
     const std::string dtype = data.get("type", "").asString();
-    if (dtype == "offer") {
-        HandleOffer(senderSid, data);
-    } else if (dtype == "candidate") {
-        HandleCandidate(senderSid, data);
+    // #338: the hub speaks for the seat's own publisher under the seat's
+    // own session id, so a frame "from self" is ours to answer — not a
+    // room publisher's stream to subscribe to.
+    bool fromSelf = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        fromSelf = m_client && !senderSid.empty() &&
+                   senderSid == m_client->session_id();
+    }
+    switch (RouteFrame(fromSelf, dtype)) {
+        case FrameRoute::SubscribeOffer:
+            HandleOffer(senderSid, data);
+            break;
+        case FrameRoute::SubscribeCandidate:
+            HandleCandidate(senderSid, data);
+            break;
+        case FrameRoute::PublisherAnswer:
+            HandlePublisherAnswer(data);
+            break;
+        case FrameRoute::PublisherReOffer:
+            HandlePublisherReOffer(data);
+            break;
+        case FrameRoute::PublisherCandidate:
+            HandlePublisherCandidate(data);
+            break;
+        case FrameRoute::Ignore:
+            break;
     }
 }
 
@@ -983,55 +1197,15 @@ void CallAdapter::HandleOffer(const std::string& senderSid,
     }
 
     rtc::Configuration rtcCfg;
-    const char* relaySource = nullptr; // said in the subscription line below
+    std::string relaySource; // said in the subscription line below
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        const std::string stun = GetString(m_config, "stun_server");
-        if (!stun.empty()) {
-            rtcCfg.iceServers.emplace_back(stun);
-        }
-        const std::string turn = GetString(m_config, "turn_server");
-        if (!turn.empty()) {
-            const auto [host, service] = RelayHostAndService(turn);
-            // #361: the pair for THIS call — minted by Talk at the join,
-            // else the config pair — lives on the media state, never in
-            // the config. JoinCall lets no call start without a complete
-            // pair when turn_server is set, and the frame handler that
-            // leads here is registered by JoinCall alone; this check is
-            // the last line of defence, because libnice segfaults on an
-            // empty relay password. Keep it if another way into a room is
-            // ever added.
-            const calls::RelayCredentials pair =
-                m_media ? m_media->relay : calls::RelayCredentials{};
-            // Leg-2's proven shape: BOTH relay transports. UDP relay
-            // preferred; TCP carries media when server→host UDP is
-            // filtered (run-9 ICE failure shape — both sides Failed
-            // with no working candidate pair). The list is empty for an
-            // incomplete pair.
-            const std::vector<calls::RelayIceServer> relays =
-                calls::RelayIceServers(host, service, pair);
-            if (relays.empty()) {
-                ALOG_ERROR("calls", "Relay "
-                            << host << " is configured but this call holds "
-                               "no complete relay pair — the subscription to "
-                            << senderSid.substr(0, 8) << " is built WITHOUT "
-                               "the relay (an empty relay password would "
-                               "crash the daemon inside libnice)");
-            } else {
-                for (const auto& relay : relays) {
-                    rtcCfg.iceServers.emplace_back(
-                        relay.host, relay.service, relay.user, relay.password,
-                        relay.tcp ? rtc::IceServer::RelayType::TurnTcp
-                                  : rtc::IceServer::RelayType::TurnUdp);
-                }
-                relaySource =
-                    pair.source == calls::RelayCredentialSource::Talk
-                        ? "minted by Talk for this call"
-                        : "from the channel config";
-            }
-        }
+        rtcCfg = CallRtcConfig(
+            m_config,
+            m_media ? m_media->relay : calls::RelayCredentials{},
+            "subscription to " + senderSid.substr(0, 8), &relaySource);
     }
-    if (relaySource) {
+    if (!relaySource.empty()) {
         ALOG_INFO("calls", "Subscription to " << senderSid.substr(0, 8)
                   << ": relay over UDP and TCP, credentials " << relaySource);
     }
@@ -1080,11 +1254,18 @@ void CallAdapter::HandleOffer(const std::string& senderSid,
         // dropped twice over (no STT endpoint, then no room to dispatch to).
         std::string sttUrl;
         std::string room;
+        bool canSpeak = false;
+        std::string platformId;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             sttUrl = m_media->stt_url;
             room = m_activeRoom;
+            // #338: how an answer reaches the room, captured with them.
+            canSpeak = !GetString(m_config, "tts_url").empty();
+            platformId = m_channelName;
         }
+        const std::string replyInstructions =
+            VoiceReplyInstruction(canSpeak, platformId);
         CallAdapter* self = this;
         pub.pipeline = std::make_unique<calls::AudioInPipeline>(
             pipeCfg, speaker,
@@ -1109,8 +1290,8 @@ void CallAdapter::HandleOffer(const std::string& senderSid,
             [self, sttUrl](const std::vector<int16_t>& pcm) -> std::string {
                 return self->TranscribePcm16k(pcm, sttUrl);
             },
-            [self, room](const calls::Utterance& u) {
-                self->OnUtterance(u, room);
+            [self, room, replyInstructions](const calls::Utterance& u) {
+                self->OnUtterance(u, room, replyInstructions);
             });
     }
 
@@ -1444,16 +1625,20 @@ void CallAdapter::FeedOpusFrame(const std::string& senderSid,
 }
 
 void CallAdapter::OnUtterance(const calls::Utterance& u,
-                              const std::string& room) {
+                              const std::string& room,
+                              const std::string& replyInstructions) {
     // Decision 5: every utterance lands as its own thread message —
     // a call segment and a chat message are indistinguishable to the
     // session (one wake path). The room is the call's own, captured when
     // the pipeline was built: trailing speech flushed at leave still lands
     // in the room it was spoken in.
     if (room.empty()) return;
+    // #338: every utterance carries how an answer reaches the room. A
+    // text reply is heard by no one in a call — the answer is a `say`.
     const std::string prompt =
         "[Call speech from " + u.speaker +
-        (u.split_bound ? "] (continuation)\n" : "]\n") + u.text;
+        (u.split_bound ? "] (continuation)\n" : "]\n") + u.text +
+        (replyInstructions.empty() ? "" : "\n\n" + replyInstructions);
     Json::Value meta;
     Json::Value origin;
     origin["user"] = u.speaker;
@@ -1534,8 +1719,14 @@ void CallAdapter::TearDownMedia() {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         media = std::move(m_media);
+        m_pubCv.notify_all(); // a `say` waiting on the publisher stops here
     }
     if (!media) return;
+    // #338: the publisher goes with the call. Closed after the detach:
+    // its callbacks find no media state and stop.
+    if (media->out && media->out->pc) {
+        try { media->out->pc->close(); } catch (...) {}
+    }
     // Flush pipelines first — trailing speech emits before teardown. The
     // media state is detached BEFORE this flush on purpose: packet
     // callbacks that start after the detach bail (FeedOpusFrame). One
@@ -1550,6 +1741,804 @@ void CallAdapter::TearDownMedia() {
         }
         if (pub.decoder) opus_decoder_destroy(pub.decoder);
     }
+}
+
+// ============================================================================
+// #338 — the publish leg and `say`
+//
+// The seat's own audio reaches a room through a publisher: a second peer
+// connection whose one send-only audio track carries TTS speech to the
+// media server. Every other seat subscribes to it like to any publisher.
+// The hub builds that publisher when it handles an `offer` addressed to
+// the seat's own session, and then speaks for it under the seat's own
+// session id — its answer, re-offers and candidates all arrive "from
+// self".
+// ============================================================================
+
+const char* CallAdapter::PublisherStageName(PublisherStage s) {
+    switch (s) {
+        case PublisherStage::None: return "none";
+        case PublisherStage::Offering: return "offering";
+        case PublisherStage::Answered: return "answered";
+        case PublisherStage::Ready: return "ready";
+        case PublisherStage::Failed: return "failed";
+    }
+    return "?";
+}
+
+bool CallAdapter::CandidateMayGo(PublisherStage stage) {
+    return stage == PublisherStage::Answered ||
+           stage == PublisherStage::Ready;
+}
+
+CallAdapter::FrameRoute CallAdapter::RouteFrame(bool fromSelf,
+                                                const std::string& dataType) {
+    if (dataType == "offer") {
+        return fromSelf ? FrameRoute::PublisherReOffer
+                        : FrameRoute::SubscribeOffer;
+    }
+    if (dataType == "candidate") {
+        return fromSelf ? FrameRoute::PublisherCandidate
+                        : FrameRoute::SubscribeCandidate;
+    }
+    if (fromSelf && dataType == "answer") return FrameRoute::PublisherAnswer;
+    return FrameRoute::Ignore;
+}
+
+std::string CallAdapter::SayPreflight(const std::string& text, bool inCall,
+                                      bool ttsConfigured) {
+    if (!inCall) return "not in a call (call.join first)";
+    if (!ttsConfigured) {
+        return "this calls channel has no tts_url, so the seat cannot speak";
+    }
+    bool blank = true;
+    for (const char c : text) {
+        if (!std::isspace(static_cast<unsigned char>(c))) {
+            blank = false;
+            break;
+        }
+    }
+    if (blank) return "say needs text";
+    const size_t chars = Utf8Length(text);
+    if (chars > kSayCapChars) {
+        return "the phrase is " + std::to_string(chars) +
+               " characters and the cap is " +
+               std::to_string(kSayCapChars) +
+               " (compose in shorter phrases; never slice one)";
+    }
+    return "";
+}
+
+std::string CallAdapter::VoiceReplyInstruction(bool canSpeak,
+                                               const std::string& platformId) {
+    if (canSpeak) {
+        return "Reply by speaking: call the channels tool with action "
+               "\"say\", platform_id \"" +
+               platformId + "\" and the text of one phrase (at most " +
+               std::to_string(kSayCapChars) +
+               " characters). Plain text is heard by no one in a call.";
+    }
+    return "This seat cannot speak in the call (channel \"" + platformId +
+           "\" has no tts_url) and plain text is heard by no one: a reply "
+           "written here reaches nobody.";
+}
+
+bool CallAdapter::CallLive() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_client && m_media;
+}
+
+void CallAdapter::SetPublisherStage(PublisherStage stage,
+                                    const std::string& failure) {
+    PublisherStage was = PublisherStage::None;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_media) return; // the call ended; nobody waits on this build
+        was = m_media->stage;
+        if (was == stage && m_media->stageFailure == failure) return;
+        m_media->stage = stage;
+        m_media->stageFailure = failure;
+    }
+    m_pubCv.notify_all(); // a `say` waiting on Ready or Failed wakes here
+    ALOG_INFO("calls", "Publisher " << PublisherStageName(was) << " -> "
+              << PublisherStageName(stage)
+              << (failure.empty() ? std::string() : ": " + failure));
+}
+
+namespace {
+
+// Records what a signaling request was for, so the hub's refusal of it can
+// be read (HandleHubError reads the map under the adapter's mutex, which
+// the caller holds). A request the hub never refuses leaves its tag
+// behind. Clearing at this size loses routing for the few in flight, and
+// an unrouted refusal is still logged.
+void TagRequestIn(std::map<std::string, std::string>& tags,
+                 const std::string& id, const std::string& what) {
+    if (id.empty()) return;
+    if (tags.size() >= 256) tags.clear();
+    tags[id] = what;
+}
+
+} // namespace
+
+bool CallAdapter::SendToPublisher(const Json::Value& data,
+                                  const std::string& what) {
+    std::string id;
+    bool queued = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_client) {
+            queued = m_client->SendToSession(m_client->session_id(), data, &id);
+            // Tagged under the same lock the hub's refusal is read with,
+            // before that lock is let go: a refusal can never be read
+            // ahead of the tag it belongs to.
+            if (queued) TagRequestIn(m_requestTags, id, what);
+        }
+    }
+    if (!queued) {
+        ALOG_WARNING("calls", "Publisher " << what
+                                     << " not sent: signaling is not joined");
+    }
+    return queued;
+}
+
+void CallAdapter::SendPublisherCandidate(const Json::Value& data,
+                                         const std::string& what) {
+    size_t heldNow = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_media || !m_media->out) return;
+        if (!CandidateMayGo(m_media->stage)) {
+            m_media->out->held.emplace_back(data, what);
+            heldNow = m_media->out->held.size();
+        }
+    }
+    if (heldNow == 0) {
+        SendToPublisher(data, what);
+        return;
+    }
+    ALOG_INFO("calls", "Publisher " << what
+              << " held until the hub has answered the offer (" << heldNow
+              << " held)");
+}
+
+void CallAdapter::HandleHubError(const Json::Value& frame) {
+    const std::string code = frame["error"]["code"].asString();
+    const std::string message = frame["error"]["message"].asString();
+    const std::string id = frame.get("id", "").asString();
+    std::string what;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto it = m_requestTags.find(id);
+        if (it != m_requestTags.end()) {
+            what = it->second;
+            m_requestTags.erase(it);
+        }
+    }
+    if (what.empty()) {
+        // Not the publish leg's: a refused requestoffer, a room error, a
+        // candidate for a publisher that left. Said, then dropped.
+        ALOG_INFO("calls", "Signaling error not tied to the publish leg: "
+                  << code << " - " << message);
+        return;
+    }
+    ALOG_WARNING("calls", "The hub refused the publisher's " << what << ": "
+                << code << " - " << message);
+    if (what == "offer") {
+        SetPublisherStage(PublisherStage::Failed,
+                          "the hub refused the seat's offer (" + code + ": " +
+                              message + ")");
+    } else if (what == "answer") {
+        SetPublisherStage(PublisherStage::Failed,
+                          "the hub refused the seat's answer to the media "
+                          "server's re-offer (" + code + ")");
+    } else if (what != "sendoffer" && code != "processing_failed") {
+        // A candidate the hub would not take at all: its publisher is
+        // gone, or the seat may no longer publish. (processing_failed on
+        // one candidate is the media server's to log.)
+        SetPublisherStage(PublisherStage::Failed,
+                          "the hub refused the publisher's candidates (" +
+                              code + ")");
+    }
+}
+
+void CallAdapter::NotifyListeners() {
+    std::vector<std::string> toTell;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_client || !m_media ||
+            m_media->stage != PublisherStage::Ready) {
+            return;
+        }
+        const std::string mySid = m_client->session_id();
+        for (const auto& p : m_client->participants()) {
+            if (p.in_call == 0 || p.session_id == mySid ||
+                m_media->notified.count(p.session_id)) {
+                continue;
+            }
+            toTell.push_back(p.session_id);
+        }
+    }
+    for (const auto& listener : toTell) {
+        std::string id;
+        bool queued = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (!m_client) return;
+            queued = m_client->SendOffer(listener, &id);
+            // Tagged under the same lock the hub's refusal is read with,
+            // as the publish leg's own requests are.
+            if (queued) TagRequestIn(m_requestTags, id, "sendoffer");
+        }
+        if (!queued) {
+            ALOG_WARNING("calls", "sendoffer to a listener not sent (signaling "
+                                     "is not joined)");
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_media) m_media->notified.insert(listener);
+        }
+        ALOG_INFO("calls", "sendoffer to " << listener.substr(0, 8)
+                  << ": the seat's audio is being published");
+    }
+}
+
+void CallAdapter::HandlePublisherAnswer(const Json::Value& data) {
+    const Json::Value& sdpNode = data["payload"]["sdp"];
+    const std::string sdp = sdpNode.isString() ? sdpNode.asString() : "";
+    const std::string sid = data.get("sid", "").asString();
+    std::shared_ptr<rtc::PeerConnection> pc;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_media || !m_media->out || !m_media->out->pc) {
+            ALOG_INFO("calls", "Publisher answer with no publisher build ignored "
+                              "(late, or after a rebuild)");
+            return;
+        }
+        if (!sid.empty() && sid != m_media->out->sid) {
+            ALOG_WARNING("calls", "Publisher answer names another publisher — "
+                                  "ignored");
+            return;
+        }
+        if (CandidateMayGo(m_media->stage)) {
+            // The run-18 lesson, on the publish side: the hub redelivers;
+            // the first answer stands.
+            ALOG_INFO("calls", "Duplicate publisher answer ignored (stage "
+                              << PublisherStageName(m_media->stage) << ")");
+            return;
+        }
+        pc = m_media->out->pc;
+    }
+    try {
+        pc->setRemoteDescription(rtc::Description(sdp, "answer"));
+    } catch (const std::exception& e) {
+        SetPublisherStage(PublisherStage::Failed,
+                          std::string("the media server's answer could not be "
+                                      "applied (") +
+                              e.what() + ")");
+        return;
+    }
+    // What the answer kept of the offer is what the track can send. A
+    // track that cannot send is the one way `say` could report a phrase
+    // as spoken that never left the seat.
+    std::string why;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_media && m_media->out && m_media->out->pc == pc &&
+            m_media->out->track) {
+            const rtc::Description::Media neg = m_media->out->track->description();
+            const auto pts = neg.payloadTypes();
+            if (!TrackCanSend(neg)) {
+                why = std::string("the media server's answer does not accept "
+                                  "audio from this seat (m-line ") +
+                      (neg.isRemoved() ? "removed"
+                                       : DirectionName(neg.direction())) +
+                      ")";
+            } else if (std::find(pts.begin(), pts.end(),
+                                 static_cast<int>(kOpusPayloadType)) ==
+                       pts.end()) {
+                why = "the media server's answer dropped the Opus format the "
+                      "seat offered (payload type 111)";
+            }
+        }
+    }
+    if (!why.empty()) {
+        SetPublisherStage(PublisherStage::Failed, why);
+        return;
+    }
+    SetPublisherStage(PublisherStage::Answered, "");
+    // Candidates gathered while the hub held the offer go out now, in
+    // the order gathered. The stage was set first, so nothing can land
+    // in the holding area after this take.
+    std::vector<std::pair<Json::Value, std::string>> toSend;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_media && m_media->out) toSend.swap(m_media->out->held);
+    }
+    if (!toSend.empty()) {
+        ALOG_INFO("calls", "Releasing " << toSend.size()
+                  << " publisher candidate(s) held for the hub's answer");
+    }
+    for (const auto& h : toSend) SendToPublisher(h.first, h.second);
+}
+
+void CallAdapter::HandlePublisherReOffer(const Json::Value& data) {
+    const Json::Value& sdpNode = data["payload"]["sdp"];
+    const std::string sdp = sdpNode.isString() ? sdpNode.asString() : "";
+    if (sdp.empty()) {
+        ALOG_WARNING("calls", "Publisher re-offer with no SDP ignored");
+        return;
+    }
+    std::shared_ptr<rtc::PeerConnection> pc;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_media || !m_media->out || !m_media->out->pc) {
+            ALOG_INFO("calls", "Publisher re-offer with no publisher build "
+                              "ignored");
+            return;
+        }
+        if (m_media->out->reOfferSdp == sdp) {
+            ALOG_INFO("calls", "Duplicate publisher re-offer ignored "
+                              "(identical SDP)");
+            return;
+        }
+        m_media->out->reOfferSdp = sdp;
+        pc = m_media->out->pc;
+    }
+    try {
+        // The library answers by itself and hands the answer to
+        // onLocalDescription, which sends it.
+        pc->setRemoteDescription(rtc::Description(sdp, "offer"));
+    } catch (const std::exception& e) {
+        ALOG_WARNING("calls", "Publisher re-offer could not be applied: "
+                                  << e.what());
+    }
+    std::string why;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_media && m_media->out && m_media->out->pc == pc &&
+            m_media->out->track &&
+            !TrackCanSend(m_media->out->track->description())) {
+            why = "the media server's re-offer took the audio track away";
+        }
+    }
+    if (!why.empty()) SetPublisherStage(PublisherStage::Failed, why);
+}
+
+void CallAdapter::HandlePublisherCandidate(const Json::Value& data) {
+    calls::RemoteCandidate rc;
+    if (!calls::ParseRemoteCandidate(data, &rc)) {
+        ALOG_WARNING("calls", "Publisher candidate that does not parse ignored");
+        return;
+    }
+    if (rc.endOfCandidates) {
+        ALOG_INFO("calls", "Publisher: the media server's candidates are "
+                          "complete");
+        return;
+    }
+    std::shared_ptr<rtc::PeerConnection> pc;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_media || !m_media->out || !m_media->out->pc) {
+            ALOG_INFO("calls", "Publisher candidate with no publisher build "
+                              "ignored");
+            return;
+        }
+        const std::string sid = data.get("sid", "").asString();
+        if (!sid.empty() && sid != m_media->out->sid) {
+            ALOG_WARNING("calls", "Publisher candidate names another publisher "
+                                  "— ignored");
+            return;
+        }
+        if (!CandidateMayGo(m_media->stage)) {
+            // Frames arrive in order on one socket, so the answer came
+            // first and was not applied: nothing here can be used.
+            ALOG_WARNING("calls", "Publisher candidate arrived before the "
+                                  "answer was applied — dropped");
+            return;
+        }
+        pc = m_media->out->pc;
+    }
+    try {
+        pc->addRemoteCandidate(rtc::Candidate(rc.candidate, rc.mid));
+        ALOG_INFO("calls", "Publisher trickle candidate from the media server, "
+                          "mid=" << rc.mid);
+    } catch (const std::exception& e) {
+        ALOG_WARNING("calls", "Publisher candidate not applied (" << rc.candidate
+                                  << "): " << e.what());
+    }
+}
+
+bool CallAdapter::EnsurePublisher(std::string* error) {
+    // One build at a time. The lock covers the decision and the start of
+    // a build — never a wait.
+    std::lock_guard<std::mutex> buildLock(m_publishMutex);
+    std::shared_ptr<rtc::PeerConnection> old;
+    rtc::Configuration rtcCfg;
+    std::string relaySource;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_client || !m_media) {
+            if (error) *error = "not in a call";
+            return false;
+        }
+        if (m_media->out && m_media->out->pc) {
+            const rtc::PeerConnection::State st = m_media->out->pc->state();
+            const bool alive = st != rtc::PeerConnection::State::Failed &&
+                               st != rtc::PeerConnection::State::Closed;
+            const auto age =
+                std::chrono::steady_clock::now() - m_media->out->builtAt;
+            // A build that never reached Ready is given up once `say` has
+            // had a whole wait for it: the next `say` rebuilds.
+            const bool stalled =
+                m_media->stage != PublisherStage::Ready &&
+                m_media->stage != PublisherStage::Failed &&
+                age > std::chrono::seconds(kPublisherWaitS + 5);
+            if (alive && m_media->stage != PublisherStage::Failed && !stalled) {
+                return true; // up, or coming: the caller waits on it
+            }
+            old = m_media->out->pc;
+        }
+        rtcCfg = CallRtcConfig(m_config, m_media->relay,
+                               "publisher connection", &relaySource);
+    }
+    // The old build stops mattering before it is closed, so its callbacks
+    // end on "not live" and can never mark the new one.
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_client || !m_media) {
+            if (error) *error = "not in a call";
+            return false;
+        }
+        m_media->out.reset();
+        m_media->stage = PublisherStage::None;
+        m_media->stageFailure.clear();
+        // A late refusal of the old build's offer is not the new one's.
+        m_requestTags.clear();
+    }
+    if (old) {
+        try {
+            old->close();
+        } catch (...) {
+        }
+    }
+    if (!relaySource.empty()) {
+        ALOG_INFO("calls", "Publisher connection: relay over UDP and TCP, "
+                           "credentials "
+                           << relaySource);
+    }
+
+    // The track. A new libdatachannel track has no SSRC and no packetizer
+    // of its own: both are set here, and without the packetizer the track
+    // would put raw Opus bytes on the wire.
+    std::shared_ptr<rtc::PeerConnection> pc;
+    std::shared_ptr<rtc::Track> track;
+    std::shared_ptr<rtc::RtpPacketizationConfig> rtp;
+    std::shared_ptr<rtc::MediaHandler> packetizer;
+    try {
+        pc = std::make_shared<rtc::PeerConnection>(rtcCfg);
+        const uint32_t ssrc = Random31();
+        rtc::Description::Audio audio("audio",
+                                      rtc::Description::Direction::SendOnly);
+        audio.addOpusCodec(kOpusPayloadType);
+        audio.addSSRC(ssrc, "animus");
+        track = pc->addTrack(audio);
+        // The config picks the first sequence number and timestamp at
+        // random (RFC 3550); the timestamp then advances 960 ticks a
+        // frame.
+        rtp = std::make_shared<rtc::RtpPacketizationConfig>(
+            ssrc, "animus", kOpusPayloadType, kOpusClockRate);
+        packetizer = std::make_shared<rtc::OpusRtpPacketizer>(rtp);
+        packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(rtp));
+        track->setMediaHandler(packetizer);
+    } catch (const std::exception& e) {
+        const std::string why =
+            std::string("the audio track could not be built (") + e.what() +
+            ")";
+        SetPublisherStage(PublisherStage::Failed, why);
+        if (error) *error = "the audio track could not be published: " + why;
+        return false;
+    }
+
+    // The publisher's id is ours to choose; the hub and the media server
+    // keep it verbatim and name it on everything they send back.
+    std::ostringstream sidStream;
+    sidStream << "animus-" << std::hex << Random31() << '-' << Random31();
+    const std::string sid = sidStream.str();
+    const std::weak_ptr<rtc::PeerConnection> selfRef = pc;
+    auto isLive = [this, selfRef]() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_media && m_media->out && m_media->out->pc &&
+               m_media->out->pc == selfRef.lock();
+    };
+    pc->onLocalDescription([this, isLive, sid](rtc::Description desc) {
+        if (!isLive()) return;
+        const std::string sdp(desc);
+        if (desc.type() == rtc::Description::Type::Offer) {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_media && m_media->out) m_media->out->localSdp = sdp;
+            }
+            ALOG_INFO("calls", "Publisher offer built ("
+                                    << sdp.size() << " bytes of SDP)");
+            // Offering before the offer goes out, not after: the hub's
+            // refusal is read on another thread, and one handled between
+            // the send and a later move to Offering would be overwritten
+            // by it — the seat would then wait out a publisher the hub
+            // had already refused.
+            SetPublisherStage(PublisherStage::Offering, "");
+            if (!SendToPublisher(
+                    SignalingClient::BuildPublisherOfferData(sdp, sid),
+                    "offer")) {
+                SetPublisherStage(PublisherStage::Failed,
+                                  "the offer could not be sent (signaling is "
+                                  "not joined)");
+            }
+        } else if (desc.type() == rtc::Description::Type::Answer) {
+            ALOG_INFO("calls", "Publisher answer sent ("
+                                    << sdp.size() << " bytes of SDP)");
+            SendToPublisher(
+                SignalingClient::BuildPublisherAnswerData(sdp, sid),
+                "answer");
+        }
+    });
+    pc->onLocalCandidate([this, isLive](rtc::Candidate cand) {
+        if (!isLive()) return;
+        const std::string text = cand.candidate();
+        if (text.empty()) return;
+        Json::Value node;
+        int line = -1;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (!m_media || !m_media->out) return;
+            line = calls::MidToMlineIndex(m_media->out->localSdp, cand.mid());
+            node = SignalingClient::BuildPublisherCandidateData(
+                m_media->out->sid,
+                calls::CandidateEnvelope(text, cand.mid(), line));
+        }
+        ALOG_INFO("calls", "Publisher trickle candidate mid="
+                                    << cand.mid() << " line=" << line);
+        SendPublisherCandidate(node, "candidate");
+    });
+    pc->onGatheringStateChange(
+        [this, isLive](rtc::PeerConnection::GatheringState g) {
+            if (g != rtc::PeerConnection::GatheringState::Complete ||
+                !isLive()) {
+                return;
+            }
+            Json::Value node;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (!m_media || !m_media->out) return;
+                node = SignalingClient::BuildPublisherCandidateData(
+                    m_media->out->sid, calls::EndOfCandidatesEnvelope());
+            }
+            ALOG_INFO("calls", "Publisher gathering complete");
+            SendPublisherCandidate(node, "end-of-candidates");
+        });
+    pc->onIceStateChange([isLive](rtc::PeerConnection::IceState s) {
+        if (isLive()) ALOG_INFO("calls", "Publisher ICE " << IceStateName(s));
+    });
+    pc->onStateChange([this, isLive](rtc::PeerConnection::State s) {
+        if (!isLive()) return;
+        ALOG_INFO("calls", "Publisher connection " << PcStateName(s));
+        if (s == rtc::PeerConnection::State::Connected) {
+            SetPublisherStage(PublisherStage::Ready, "");
+            NotifyListeners();
+        } else if (s == rtc::PeerConnection::State::Failed) {
+            SetPublisherStage(PublisherStage::Failed,
+                              "the publisher's transport failed (ICE)");
+        } else if (s == rtc::PeerConnection::State::Closed) {
+            SetPublisherStage(PublisherStage::Failed,
+                              "the publisher's connection closed");
+        }
+    });
+
+    // Live before anything can fire: the callbacks answer "is this the
+    // call's publisher?" by comparing against this.
+    auto out = std::make_unique<MediaState::Out>();
+    out->pc = pc;
+    out->track = track;
+    out->rtp = rtp;
+    out->packetizer = packetizer;
+    out->sid = sid;
+    out->builtAt = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_client || !m_media) { // the call ended while this was built
+            if (error) *error = "not in a call";
+            return false;
+        }
+        m_media->out = std::move(out);
+    }
+    try {
+        pc->setLocalDescription(); // the offer leaves through onLocalDescription
+    } catch (const std::exception& e) {
+        const std::string why =
+            std::string("the offer could not be built (") + e.what() + ")";
+        SetPublisherStage(PublisherStage::Failed, why);
+        if (error) *error = "the audio track could not be published: " + why;
+        return false;
+    }
+    return true;
+}
+
+bool CallAdapter::WaitForPublisher(std::string* error) {
+    const double deadline = SteadyNow() + kPublisherWaitS;
+    std::unique_lock<std::mutex> lock(m_mutex);
+    for (;;) {
+        if (!m_client || !m_media) {
+            if (error) *error = "the call ended while the publisher was coming up";
+            return false;
+        }
+        if (m_media->stage == PublisherStage::Ready) return true;
+        if (m_media->stage == PublisherStage::Failed) {
+            if (error) *error = "the seat's publisher is down: " + m_media->stageFailure;
+            return false;
+        }
+        const double now = SteadyNow();
+        if (now >= deadline) {
+            if (error)
+                *error = "the seat's publisher did not come up within " +
+                         std::to_string(kPublisherWaitS) + " s (last stage: " +
+                         PublisherStageName(m_media->stage) + ")";
+            return false;
+        }
+        const auto wake = std::chrono::steady_clock::time_point() +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(deadline));
+        m_pubCv.wait_until(lock, wake); // woken by a stage change or the end
+    }
+}
+
+bool CallAdapter::SendVoiceFrame(const std::vector<uint8_t>& packet) {
+    std::shared_ptr<rtc::Track> track;
+    uint32_t ts = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_client || !m_media || !m_media->out || !m_media->out->track ||
+            !m_media->out->rtp ||
+            m_media->stage != PublisherStage::Ready) {
+            return false;
+        }
+        MediaState::Out& out = *m_media->out;
+        // 20 ms of Opus at 48 kHz is 960 ticks (RFC 7587): one frame, one
+        // step from the randomized first timestamp the config picked.
+        ts = out.rtp->timestamp +
+             static_cast<uint32_t>(out.framesSent) * kRtpTicksPerFrame;
+        out.framesSent++;
+        track = out.track;
+    }
+    try {
+        if (!track->isOpen()) return false;
+        // rtc::byte is std::byte; the pipeline hands out uint8_t.
+        track->sendFrame(reinterpret_cast<const rtc::byte*>(packet.data()),
+                         packet.size(), rtc::FrameInfo(ts));
+    } catch (const std::exception& e) {
+        ALOG_WARNING("calls", "Voice frame not sent: " << e.what());
+        return false;
+    }
+    return true;
+}
+
+bool CallAdapter::SayCall(const std::string& text, std::string* error) {
+    // One phrase at a time, and none queued: a second caller is told no.
+    bool expected = false;
+    if (!m_saying.compare_exchange_strong(expected, true)) {
+        if (error) *error = "the seat is already speaking; nothing is queued";
+        return false;
+    }
+    struct Release {
+        std::atomic<bool>& flag;
+        ~Release() { flag.store(false); }
+    } release{m_saying};
+
+    bool inCall = false;
+    bool ttsConfigured = false;
+    std::string ttsUrl;
+    std::string voice;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        inCall = m_client && m_media;
+        ttsUrl = GetString(m_config, "tts_url");
+        ttsConfigured = !ttsUrl.empty();
+        voice = GetString(m_config, "tts_voice");
+    }
+    const std::string phrase = TrimCopy(text);
+    std::string why = SayPreflight(phrase, inCall, ttsConfigured);
+    if (!why.empty()) {
+        if (error) *error = why;
+        return false;
+    }
+    ALOG_INFO("calls", "say: " << Utf8Length(phrase) << " characters");
+
+    // The publisher comes first: text that is synthesized before there is
+    // a track to carry it is audio nobody hears.
+    if (!EnsurePublisher(&why) || !WaitForPublisher(&why)) {
+        if (error) *error = why;
+        return false;
+    }
+
+    while (!ttsUrl.empty() && ttsUrl.back() == '/') ttsUrl.pop_back();
+    if (voice.empty()) voice = "en_US-lessac-medium";
+    Json::Value body;
+    body["text"] = phrase;
+    body["voice"] = voice;
+    HttpClient::Request req;
+    req.method = "POST";
+    req.url = ttsUrl + "/synthesize";
+    req.headers["Content-Type"] = "application/json";
+    Json::StreamWriterBuilder writer;
+    req.body = Json::writeString(writer, body);
+    const auto resp = m_ctx.httpClient.Execute(req);
+    if (resp.status_code != 200) {
+        // Status 0 is a transport verdict; the named cause rides
+        // resp.error (same shape as the STT path).
+        const std::string cause =
+            resp.error.empty() ? std::string() : " - " + resp.error;
+        ALOG_WARNING("calls", "audio-out: TTS refused a "
+                                    << Utf8Length(phrase) << "-character "
+                                       "phrase (HTTP "
+                                    << resp.status_code << cause << ")");
+        if (error)
+            *error = "text-to-speech did not synthesize the phrase (HTTP " +
+                     std::to_string(resp.status_code) + cause + ")";
+        return false;
+    }
+    const std::vector<uint8_t> wav(resp.body.begin(), resp.body.end());
+    const bool isWav = wav.size() >= 12 && wav[0] == 'R' && wav[1] == 'I' &&
+                       wav[2] == 'F' && wav[3] == 'F' && wav[8] == 'W' &&
+                       wav[9] == 'A' && wav[10] == 'V' && wav[11] == 'E';
+    if (!isWav) {
+        if (error)
+            *error = "text-to-speech did not return WAV audio (" +
+                     std::to_string(wav.size()) + " bytes, no RIFF/WAVE "
+                                            "header): nothing was said";
+        return false;
+    }
+    const calls::AudioOutPipeline pipeline;
+    const calls::PreparedPhrase prepared = pipeline.Prepare(wav);
+    if (!prepared.ok()) {
+        if (error)
+            *error = "the synthesized audio could not be prepared: " +
+                     prepared.error;
+        return false;
+    }
+
+    size_t sent = 0;
+    const calls::PlayResult played = calls::AudioOutPipeline::Play(
+        prepared,
+        [this, &sent](const std::vector<uint8_t>& packet) {
+            if (!SendVoiceFrame(packet)) return false;
+            ++sent;
+            return true;
+        },
+        SteadyNow, SteadySleepUntil,
+        [this]() { return !CallLive(); }); // the abort check: the call ended
+    const size_t total = prepared.frames.size();
+    if (played.aborted) {
+        if (error)
+            *error = "the call ended after " + std::to_string(sent) + " of " +
+                     std::to_string(total) +
+                     " audio frames: the phrase was not fully spoken";
+        return false;
+    }
+    if (!played.error.empty() || sent != total) {
+        if (error)
+            *error = "the seat stopped sending audio after " +
+                     std::to_string(sent) + " of " + std::to_string(total) +
+                     " frames: " +
+                     (played.error.empty()
+                          ? std::string("the track refused a frame")
+                          : played.error);
+        return false;
+    }
+    ALOG_INFO("calls", "Said " << Utf8Length(phrase) << " characters in "
+                                << sent << " frames ("
+                                << sent * kRtpTicksPerFrame / kOpusClockRate
+                                << " s of audio)");
+    return true;
 }
 
 } // namespace animus::kernel
