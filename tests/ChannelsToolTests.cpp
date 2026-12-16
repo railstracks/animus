@@ -799,6 +799,80 @@ void TestSayDescriptionAsksForSentences() {
 }
 #endif
 
+#ifdef ANIMUS_WITH_CALLS
+// ============================================================================
+// Test: #336 — the call.status verb, through the tool
+// ============================================================================
+
+// The path under test: the channels tool's `status` action, by instance
+// name, through ChannelManager to the calls adapter's CallStatus(), and
+// back as the tool's result.
+//
+// Test seam: a fresh ChannelManager is not running, so RestartChannel takes
+// its synchronous branch and starts the adapter inline. Starting a calls
+// adapter opens no connection (the signaling client is created per call),
+// so this runs offline.
+void TestCallStatusVerb() {
+    std::cerr << "  TestCallStatusVerb...";
+
+    HttpClient http;
+    ChannelManager manager(http, nullptr, {}, {});
+    ChannelsTool tool;
+    tool.SetChannelManager(&manager);
+
+    ChannelState st;
+    st.name = "seat";
+    st.type = "calls";
+    st.enabled = true;
+    st.config = Json::Value(Json::objectValue);
+    st.config["nextcloud_url"] = "https://cloud.example.test";
+    st.config["username"] = "seat";
+    st.config["app_password"] = "test-only-app-password";
+    st.config["tts_url"] = "http://tts.example.test:5000";
+    std::string err;
+    Assert(manager.CreateChannel(st, &err), "#336 create the calls channel: " + err);
+    Assert(manager.RestartChannel("seat", &err), "#336 start the calls channel: " + err);
+
+    const auto status = [&](const std::string& platformId) {
+        ToolCall call;
+        call.id = "t336-status";
+        call.arguments = MakeToolCall("status", platformId);
+        return tool.Execute(call);
+    };
+
+    // 1. Armed, not in a call: a success that says so.
+    {
+        const ToolResult r = status("calls:seat");
+        Assert(r.success,
+               "#336 status on an armed seat reports success, error: " + r.error);
+        const Json::Value out = ParseResult(r.output);
+        Assert(out.isObject() && out["status"].asInt() == 200,
+               "#336 status wraps the body as status 200, got: " + r.output);
+        const Json::Value data = out["data"];
+        Assert(data.isObject() && data.isMember("in_call") && !data["in_call"].asBool(),
+               "#336 status reports in_call false on an armed seat, got: " + r.output);
+        Assert(data.isMember("room") && data["room"].asString().empty(),
+               "#336 status reports an empty room when no call is up, got: " + r.output);
+        Assert(data.isMember("can_say") && data["can_say"].asBool(),
+               "#336 status reports can_say true when tts_url is set, got: " + r.output);
+        Assert(!data.isMember("state") && !data.isMember("participants"),
+               "#336 status carries no signaling state when no call is up, got: " + r.output);
+    }
+
+    // 2. No calls channel by that name: a refusal that says so. The
+    //    manager answers an empty object; before the fix the tool failed
+    //    with no reason at all.
+    {
+        const ToolResult r = status("calls:nosuchseat");
+        Assert(!r.success, "#336 status on an unknown instance reports failure");
+        Assert(r.error.find("nosuchseat") != std::string::npos,
+               "#336 the refusal names the instance, got error: '" + r.error + "'");
+    }
+
+    std::cerr << " done.\n";
+}
+#endif
+
 int main() {
     std::cerr << "ChannelsTool tests:\n";
 
@@ -812,6 +886,7 @@ int main() {
     TestIrcBridgeInferenceAndGate();
 #ifdef ANIMUS_WITH_CALLS
     TestSayDescriptionAsksForSentences();
+    TestCallStatusVerb();
 #endif
 
     std::cerr << "\n";

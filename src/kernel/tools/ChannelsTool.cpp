@@ -159,9 +159,17 @@ void ChannelsTool::RegisterCallsPlugin() {
             result.output = result.success ? "Left the call" : "";
         } else if (action == "status") {
             const Json::Value status = m_channelManager->CallStatus(instance);
-            result.success = status.get("in_call", false).asBool()
-                ? true : !status.empty();
-            result.output = ResultToJsonString(status);
+            if (status.empty()) {
+                // The manager answers an empty object when it has no calls
+                // adapter by that name: none exists, none is started, or the
+                // channel is not a calls channel. Name it: a failure with no
+                // reason is a silent no-op (#336).
+                result.success = false;
+                err = "no started calls channel by that name: " + instance;
+            } else {
+                result.success = true;
+                result.output = ResultToJsonString(status);
+            }
         } else if (action == "say") {
             // #338: blocks for the publisher, the synthesis and the
             // playback. True only when every frame of the phrase went
