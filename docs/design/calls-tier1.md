@@ -30,7 +30,7 @@ overlapped), and per-speaker attribution from the SFU.
 | `nextcloud` package v0.6.3 ([railstracks/animus-package-nextcloud](https://github.com/railstracks/animus-package-nextcloud), registry) | Chat + voice-note lane (`talk send` / `talk say`), standing writes, captions | **Keep as the async/chat lane.** Calls do **not** extend the Lua package: a WebRTC media plane cannot live in Lua |
 | whisper_stt + tts services | Swarm services, proven (STT 17 s audio at ~3000× realtime; TTS 0.14–0.86 s/phrase) | **Keep** as the STT/TTS engines — these are voice.md's "local by default" providers |
 | Interjection primitive | Design decided 2026-11-06 (message-thread framing, next-step visibility); kernel audit ticket #1 to confirm adapters already interject | **Consume.** Call segments ride the same path; no new primitive |
-| voice.md contracts | `say()` emission with enforced phrase cap, `audio.cancel()`, model-mediated barge-in, utterance events (not transcript firehose), audio never in prompt | **Consume verbatim** for the call lane |
+| voice.md contracts | `say()` emission with enforced phrase cap, model-mediated barge-in, utterance events (not transcript firehose), audio never in prompt. `audio.cancel()` was in this row on 2026-11-19; the owner dropped it on 2026-12-09 (see *Publish leg*) | **Consume verbatim** for the call lane |
 | Cortex virtual audio devices | Designed (voice.md/cortex.md), **not yet implemented** | **Gap.** Open question 1 stages how to cross it |
 
 ## Architecture
@@ -49,11 +49,15 @@ to the session — talk-channel.md §4's one-wake-path principle, extended.
 **Outbound (speak):** the session emits via a `say()`-class tool (never text
 yield — the #328 discipline) → tts service renders → Opus encode @48 k →
 audio track published to the SFU. Phrase cap and pacing carry over from
-talk-channel.md §3; `audio.cancel()` drops the playback queue per voice.md.
+talk-channel.md §3. `say()` blocks for the phrase and queues nothing, so there
+is no playback queue and no `audio.cancel()` (owner ruling 2026-12-09; see
+*Publish leg*).
 
 **Barge-in:** model-mediated per voice.md — inbound segments interject
-mid-chain; the next step decides supersede (`audio.cancel()` + revised `say()`)
-or continue. One structural exception: the agent never transcribes its own
+mid-chain. A phrase in progress plays to its end; speech that lands during it
+is held for the step that follows, and that step decides what is said next: a
+`say()` that answers the new speech, or one that continues the answer. One
+structural exception: the agent never transcribes its own
 playback (never-subscribe-own-publisher + VAD hold while transmitting) —
 echo gating is kernel-level, not model-mediated. This is the audio cousin of
 the room-26 ping-pong lesson (Nov 19): loops gate structurally.
@@ -124,14 +128,15 @@ webrtc VAD → bounded segmentation → chunked whisper_stt):
 - Latency: 0.61–0.87 s per ≤15 s chunk → utterance events land ~2 s after
   speech ends (1.2 s end-silence + STT). Phase 1 cadence budget holds.
 
-## Publish leg — the seat speaks (`say`, #338; built Dec 2026, gated offline, not yet heard live)
+## Publish leg — the seat speaks (`say`, #338; built Dec 2026, heard live 2026-12-16)
 
 The legs above bring speech in. The publish leg is the seat's own audio going
 out: one publisher peer connection per seat, offered to the seat's own
 session so the hub hands it to the media server, carrying text-to-speech.
-It is built and gated offline against a loopback fake hub. **It has not yet
-been heard in a live call** — read every line below as implemented, not
-proven.
+It is built and gated offline against a loopback fake hub, and was heard
+live on 2026-12-16, when the owner accepted it
+([#338](https://github.com/railstracks/animus/issues/338#issuecomment-7781848544)).
+What those calls did not exercise is implemented, not proven.
 
 **Config.** Two `calls` keys: `tts_url` (the TTS package's base URL) and the
 optional `tts_voice` (default `en_US-lessac-medium`). A channel with
@@ -187,8 +192,9 @@ the seat's offer: `say` fails at once by name, nothing reaches TTS, a later
 answer and a candidate. The preflight refusals, the cap, the candidate hold
 rule, and both reply instructions.
 
-**Not in this leg.** A minimum interval between phrases, and
-`audio.cancel()` — with no playback queue, leaving the call is the stop.
+**Not in this leg.** A minimum interval between phrases.
+`audio.cancel()` is dropped, not deferred (owner ruling 2026-12-09): with no
+playback queue it has no job. Leaving the call is the only stop.
 
 ## Phases
 
@@ -203,7 +209,7 @@ rule, and both reply instructions.
   `call.status`; post-call summary via the existing chat lane. Exit: agent
   attends a live call and the owner sees live acknowledgment + after-call
   summary.
-- **Phase 2 — speak.** `say()`-into-call, phrase cap, `audio.cancel()`.
+- **Phase 2 — speak.** `say()`-into-call, phrase cap, blocking; no queue.
   Exit: owner asks aloud mid-call, agent answers aloud; a mid-answer
   interjection measurably changes what is spoken next.
 - **Phase 3 — cadence & etiquette.** Digest-bounded wakes for long calls,
@@ -218,7 +224,8 @@ rule, and both reply instructions.
 - **Integration:** solo join (publish leg); two-seat loopback (subscribe leg);
   reconnect (resume) mid-call.
 - **End-to-end (the acceptance):** live two-party call, owner + one seat —
-  both directions audible and speaker-attributed; barge-in demonstrated;
+  both directions audible and speaker-attributed; an interjection between
+  phrases changes what is spoken next;
   call lane produces no room-text spam.
 
 ## Ticket sketch (cut after red-line)
@@ -227,7 +234,8 @@ rule, and both reply instructions.
 2. Signaling client: WS, hello/resume/bye, room, message relay, reconnect
 3. Call adapter + lifecycle verbs (`call.join` / `call.leave` / `call.status`)
 4. Audio-in pipeline → utterance events → thread path (incl. interjection audit #1 confirmation)
-5. Audio-out pipeline: `say()` → tts → Opus → publish; `audio.cancel()`
+5. Audio-out pipeline: `say()` → tts → Opus → publish (blocking;
+   `audio.cancel()` dropped 2026-12-09)
 6. Cadence config + digest wakes (shared with #295)
 7. Echo gates (never-subscribe-self, transmit-hold)
 
@@ -260,7 +268,9 @@ rule, and both reply instructions.
    later tuning.
 4. **Barge-in: model-mediated policy, structural echo gate.** The
    never-hear-oneself gate stays kernel-structural; no heuristic mid-TTS
-   kill.
+   kill. **Amended 2026-12-09:** no playback queue — `say()` blocks for the
+   phrase and `audio.cancel()` is dropped, so the agent decides what is said
+   next at a phrase boundary and never mid-phrase.
 5. **Interjection granularity: per-utterance thread messages for v1.**
    Tuning deliberately deferred until a functioning call exists; digest
    coalescing remains Phase 3 config.
