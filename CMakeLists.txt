@@ -166,8 +166,12 @@ endif()
 # ============================================================================
 # docs/design/calls-tier1.md, ticket sketch #1: dependencies land first,
 # the adapter follows. Signaling rides drogon's WebSocketClient, so
-# libdatachannel's own WebSocket and SCTP (data channels) stay off — the
-# lane is audio media only (DTLS-SRTP + ICE via libnice). libdatachannel
+# libdatachannel's own WebSocket stays off. Its SCTP (data channels)
+# cannot be left out: v0.24.6's CMake has no such option (the NO_SCTP
+# once set here was read by nothing). Since #338 the publisher carries
+# a data channel, so that its offer has a data section; the lane still
+# sends audio media only (DTLS-SRTP + ICE via libnice), nothing on the
+# channel. libdatachannel
 # uses the OpenSSL backend (already a kernel dependency; no second TLS
 # stack). fvad is the standalone extraction of the WebRTC C VAD whose
 # behavior the Phase 0 leg-3 reference validated (aggressiveness 2 default).
@@ -180,7 +184,6 @@ if(ANIMUS_WITH_CALLS)
   include(FetchContent)
 
   set(NO_WEBSOCKET ON CACHE BOOL "" FORCE)
-  set(NO_SCTP ON CACHE BOOL "" FORCE)
   set(NO_EXAMPLES ON CACHE BOOL "" FORCE)
   set(NO_TESTS ON CACHE BOOL "" FORCE)
   # ICE via libnice, not libjuice: the steadyfort media leg needs

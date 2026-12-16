@@ -152,11 +152,34 @@ int main() {
         payload["candidate"] = env;
         check(hubAccepts(payload), "hub rule: the envelope is accepted");
 
-        Json::Value endPayload(Json::objectValue);
-        endPayload["candidate"] = wire::EndOfCandidatesEnvelope();
-        check(hubAccepts(endPayload) &&
-                  endPayload["candidate"]["candidate"].asString().empty(),
-              "hub rule: end-of-candidates is the object with an empty string");
+        // The media server's rule for a candidate object (Janus 1.4.3,
+        // ice.c janus_ice_trickle_parse): it names its section, sdpMid
+        // or sdpMLineIndex, or it is Janus's own "completed" form.
+        const auto janusAccepts = [](const Json::Value& candidate) {
+            if (!candidate.isObject()) return true;
+            return candidate.isMember("completed") ||
+                   candidate.isMember("sdpMid") ||
+                   candidate.isMember("sdpMLineIndex");
+        };
+        check(janusAccepts(env),
+              "media server rule: the candidate envelope names its section");
+        Json::Value oldEnd(Json::objectValue);
+        oldEnd["candidate"] = "";
+        check(!janusAccepts(oldEnd),
+              "media server rule: an empty candidate naming no section is "
+              "refused — what the seat sent until Dec 15 2026, on both legs");
+
+        // The end of candidates is the hub's own message. The hub takes
+        // it and sets it aside for the media server: nothing is left to
+        // be refused.
+        const Json::Value endMessage =
+            wire::SignalingClient::BuildEndOfCandidatesData("pub-1");
+        check(endMessage["type"] == "endOfCandidates" &&
+                  endMessage["roomType"] == "video" &&
+                  endMessage["sid"].asString() == "pub-1" &&
+                  !endMessage.isMember("payload"),
+              "hub rule: the end of candidates is an endOfCandidates message "
+              "for the same stream, carrying no candidate");
 
         // Regression witness: the shape runs 11-18 actually sent.
         Json::Value bare(Json::objectValue);
@@ -623,13 +646,14 @@ int main() {
               "wire: a publisher candidate rides under payload.candidate, sid "
               "repeated");
         const Json::Value end =
-            calls::SignalingClient::BuildPublisherCandidateData(
-                sid, calls::EndOfCandidatesEnvelope());
-        check(end["payload"]["candidate"].isObject() &&
-                  end["payload"]["candidate"]["candidate"] == "" &&
-                  !end["payload"]["candidate"].isMember("sdpMid") &&
-                  !end["payload"]["candidate"].isMember("sdpMLineIndex"),
-              "wire: end-of-candidates is the empty candidate in the same envelope");
+            calls::SignalingClient::BuildEndOfCandidatesData(sid);
+        check(end["type"] == "endOfCandidates" &&
+                  end["roomType"] == "video" &&
+                  end["sid"].asString() == sid &&
+                  !end.isMember("payload"),
+              "wire: the end of candidates is the hub's endOfCandidates message "
+              "for the seat's stream — not an empty candidate, which the media "
+              "server refuses for naming no section");
     }
 
     if (failures > 0) {

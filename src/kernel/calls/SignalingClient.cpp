@@ -717,6 +717,14 @@ Json::Value SignalingClient::BuildPublisherCandidateData(
     return data;
 }
 
+Json::Value SignalingClient::BuildEndOfCandidatesData(const std::string& sid) {
+    Json::Value data;
+    data["type"] = "endOfCandidates";
+    data["roomType"] = "video";
+    data["sid"] = sid;
+    return data;
+}
+
 void SignalingClient::SetFrameCallback(FrameCallback cb) {
     impl_->frame_cb = std::move(cb);
 }

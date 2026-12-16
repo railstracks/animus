@@ -213,10 +213,19 @@ public:
 
     /// A trickle candidate for the seat's own publisher, addressed to its
     /// own session the same way. `envelope` is a SignalingWire.h
-    /// CandidateEnvelope; the end-of-candidates marker is the same envelope
-    /// with an empty candidate string.
+    /// CandidateEnvelope, which names its section: Janus refuses a
+    /// candidate object that does not.
     static Json::Value BuildPublisherCandidateData(
         const std::string& sid, const Json::Value& envelope);
+
+    /// The end of the seat's candidates, in the hub's own message for it.
+    /// This is what Talk's browsers send. The hub takes it and, on the
+    /// Janus backend, sets it aside (sfu/janus publisher.go and
+    /// subscriber.go: "endOfCandidates" — ignore), so nothing reaches
+    /// the media server that it could refuse. `sid` is the stream the
+    /// candidates belonged to: the seat's publisher id, or the publisher
+    /// the seat receives.
+    static Json::Value BuildEndOfCandidatesData(const std::string& sid);
 
     /// Exponential backoff for reconnect attempt n (0-based):
     /// base * 2^n, clamped to max. Attempt < 0 yields base.
