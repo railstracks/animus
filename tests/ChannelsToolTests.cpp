@@ -749,6 +749,56 @@ void TestOutboundAutoAlt() {
     unlink(dbTpl);
 }
 
+#ifdef ANIMUS_WITH_CALLS
+// ============================================================================
+// Test: #382 — the `say` description asks for one or two sentences
+// ============================================================================
+
+// The Dec 9 design note (#338, comment 7534908102) says the tool description
+// asks for one or two sentences per call: a phrase, once started, plays to
+// its end, so the gap between phrases is the only place a listener can
+// answer. The cap and the blocking stay in the wording.
+// GetPlugin() is protected on the composite; a subclass is the test's
+// window onto a plugin's action schemas.
+class CallsPluginProbe : public ChannelsTool {
+public:
+    const CompositePlugin* Calls() const { return GetPlugin("calls"); }
+};
+
+void TestSayDescriptionAsksForSentences() {
+    std::cerr << "  TestSayDescriptionAsksForSentences...";
+
+    CallsPluginProbe tool;
+    const CompositePlugin* calls = tool.Calls();
+    Assert(calls != nullptr, "#382: the calls plugin is registered");
+    if (!calls) {
+        std::cerr << " done.\n";
+        return;
+    }
+    const auto it = calls->actionSchemas.find("say");
+    Assert(it != calls->actionSchemas.end(), "#382: the calls plugin has a say action");
+    if (it == calls->actionSchemas.end()) {
+        std::cerr << " done.\n";
+        return;
+    }
+    Assert(!it->second.empty() && it->second[0].name == "text",
+           "#382: say takes a text parameter");
+    if (it->second.empty()) {
+        std::cerr << " done.\n";
+        return;
+    }
+    const std::string& description = it->second[0].description;
+    Assert(description.find("sentences") != std::string::npos,
+           "#382: the say description asks for sentences, got: " + description);
+    Assert(description.find("256") != std::string::npos,
+           "#382: the say description keeps the character cap, got: " + description);
+    Assert(description.find("Blocks until") != std::string::npos,
+           "#382: the say description says it blocks, got: " + description);
+
+    std::cerr << " done.\n";
+}
+#endif
+
 int main() {
     std::cerr << "ChannelsTool tests:\n";
 
@@ -760,6 +810,9 @@ int main() {
     TestChannelsToolMissingAction();
     TestChannelsToolWithLuaAdapter();
     TestIrcBridgeInferenceAndGate();
+#ifdef ANIMUS_WITH_CALLS
+    TestSayDescriptionAsksForSentences();
+#endif
 
     std::cerr << "\n";
     if (g_failures > 0) {

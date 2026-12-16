@@ -162,9 +162,10 @@ is made before the offer is sent, so a refusal can never be overwritten by
 a later stage move.
 
 **`say`.** The `channels` tool's `say` action takes one `text`: a single
-phrase of at most 256 characters, counted as UTF-8 characters. A longer
-phrase is refused with the instruction to compose in shorter phrases, never
-sliced. It blocks for the length of the phrase and queues nothing — a second
+phrase of at most 256 characters, counted as UTF-8 characters. The
+description asks for one or two sentences per call, since the gap between
+phrases is the only place a listener can answer. A longer phrase is refused
+with the instruction to compose in shorter phrases, never sliced. It blocks for the length of the phrase and queues nothing — a second
 `say` while one is speaking is refused. The order is fixed, and whichever
 step fails is the error the caller gets:
 
