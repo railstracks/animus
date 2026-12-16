@@ -14,12 +14,21 @@
 //     agent never ran a single check.
 //
 // Server rules (api/signaling.go CheckValid, server/clientsession.go
-// sendCandidate, sfu/janus):
+// sendCandidate, sfu/janus; the media server's side re-read Dec 16 2026
+// in Janus 1.4.3, ice.c janus_ice_trickle_parse):
 //   - payload.candidate must be a nested object holding "candidate".
 //     A bare string fails ConvertStringMap -> invalid_candidate.
-//   - "candidate": "" inside that object is the end-of-candidates signal.
 //   - the object is handed to the MCU untouched (handle.Trickle), so it
 //     is what carries sdpMid / sdpMLineIndex for Janus's m-line lookup;
+//   - Janus takes no candidate object that names no section: with
+//     neither sdpMid nor sdpMLineIndex it answers "Trickle error:
+//     missing mandatory element (sdpMid or sdpMLineIndex)". The seat's
+//     end-of-candidates was such an object (an empty candidate string,
+//     no name), and the hub logged its refusal for both legs of every
+//     call (third real call, Dec 15 2026 21:17:09Z). The end of
+//     candidates is the hub's own message now
+//     (SignalingClient::BuildEndOfCandidatesData), and every candidate
+//     object built here names its section;
 //   - inbound from the MCU the object is Janus's own trickle shape
 //     {"sdpMid","sdpMLineIndex","candidate"} (janus.go TrickleMsg).
 
@@ -47,11 +56,6 @@ inline Json::Value CandidateEnvelope(const std::string& candidate,
     if (!mid.empty()) cand["sdpMid"] = mid;
     if (mlineIndex >= 0) cand["sdpMLineIndex"] = mlineIndex;
     return cand;
-}
-
-/// End-of-candidates: the same envelope with an empty candidate string.
-inline Json::Value EndOfCandidatesEnvelope() {
-    return CandidateEnvelope("", "", -1);
 }
 
 struct RemoteCandidate {

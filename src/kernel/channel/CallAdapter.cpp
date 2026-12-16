@@ -383,6 +383,9 @@ constexpr uint32_t kRtpTicksPerFrame = 960;
 // How long `say` waits for the audio track to come up: one offer round
 // trip through the hub and the media server, then ICE and DTLS.
 constexpr int kPublisherWaitS = 20;
+// #338: the name of the data channel the publisher carries. The seat
+// never sends on it; it exists so the offer has a data section.
+constexpr const char* kPublisherDataLabel = "animus";
 
 // One random value in [1, 2^31): an SSRC that is neither zero nor
 // guessable.
@@ -640,6 +643,10 @@ struct CallAdapter::MediaState {
         std::shared_ptr<rtc::Track> track;
         std::shared_ptr<rtc::RtpPacketizationConfig> rtp; // SSRC + RTP clock
         std::shared_ptr<rtc::MediaHandler> packetizer;    // keeps the chain alive
+        // #338: kept for the publisher's life, never created and dropped:
+        // an offer carries a data section only while the channel is alive
+        // (libdatachannel populateLocalDescription).
+        std::shared_ptr<rtc::DataChannel> dataChannel;
         std::string sid;        // ours to choose; repeated on every frame
         std::string localSdp;   // our offer: locates a candidate's m-line
         std::string reOfferSdp; // replay guard for the media server's re-offers
@@ -1396,13 +1403,24 @@ void CallAdapter::HandleOffer(const std::string& senderSid,
         }
     });
 
-    pc->onGatheringStateChange([this, senderSid, isLive, sendTrickle](
+    // The end of candidates goes out in the hub's own message, never as
+    // a candidate with an empty string: Janus refuses a candidate that
+    // names no section (SignalingWire.h).
+    pc->onGatheringStateChange([this, senderSid, recvSid, isLive](
                                    rtc::PeerConnection::GatheringState g) {
         if (g != rtc::PeerConnection::GatheringState::Complete) return;
         if (!isLive()) return;
+        bool sent = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            sent = m_client &&
+                   m_client->SendToSession(
+                       senderSid,
+                       SignalingClient::BuildEndOfCandidatesData(recvSid));
+        }
         ALOG_INFO("calls", "Gathering complete for "
-                  << senderSid.substr(0, 8) << " — end-of-candidates sent");
-        sendTrickle(calls::EndOfCandidatesEnvelope());
+                  << senderSid.substr(0, 8) << " — end-of-candidates "
+                  << (sent ? "sent" : "not sent: signaling is not joined"));
     });
 
     pc->onIceStateChange([this, senderSid, isLive](
@@ -2122,11 +2140,16 @@ void CallAdapter::HandlePublisherReOffer(const Json::Value& data) {
         pc = m_media->out->pc;
     }
     try {
-        // The library answers by itself and hands the answer to
+        // The answer is asked for here, not by the library: the publisher
+        // negotiates only when the adapter says so (EnsurePublisher sets
+        // disableAutoNegotiation). The type is read from the signaling
+        // state, so this is an answer; it leaves through
         // onLocalDescription, which sends it.
         pc->setRemoteDescription(rtc::Description(sdp, "offer"));
+        pc->setLocalDescription();
     } catch (const std::exception& e) {
-        ALOG_WARNING("calls", "Publisher re-offer could not be applied: "
+        ALOG_WARNING("calls", "Publisher re-offer could not be applied or "
+                                  "answered: "
                                   << e.what());
     }
     std::string why;
@@ -2218,6 +2241,15 @@ bool CallAdapter::EnsurePublisher(std::string* error) {
         rtcCfg = CallRtcConfig(m_config, m_media->relay,
                                "publisher connection", &relaySource);
     }
+    // #338: this connection negotiates when the adapter says so, and only
+    // then. With the library's auto-negotiation on, creating the data
+    // channel below is itself what starts the offer — from inside that
+    // call, before the callbacks exist and before this build is the
+    // call's publisher: the offer would be lost, and the
+    // setLocalDescription() at the end ignored, the connection already
+    // being in state HaveLocalOffer. For the same reason the media
+    // server's re-offers are answered explicitly (HandlePublisherReOffer).
+    rtcCfg.disableAutoNegotiation = true;
     // The old build stops mattering before it is closed, so its callbacks
     // end on "not live" and can never mark the new one.
     {
@@ -2251,6 +2283,7 @@ bool CallAdapter::EnsurePublisher(std::string* error) {
     std::shared_ptr<rtc::Track> track;
     std::shared_ptr<rtc::RtpPacketizationConfig> rtp;
     std::shared_ptr<rtc::MediaHandler> packetizer;
+    std::shared_ptr<rtc::DataChannel> dataChannel;
     try {
         pc = std::make_shared<rtc::PeerConnection>(rtcCfg);
         const uint32_t ssrc = Random31();
@@ -2259,6 +2292,18 @@ bool CallAdapter::EnsurePublisher(std::string* error) {
         audio.addOpusCodec(kOpusPayloadType);
         audio.addSSRC(ssrc, "animus");
         track = pc->addTrack(audio);
+        // #338 (third real call, Dec 15 2026): a data channel on the
+        // publisher, so the offer carries a data section. Talk's browser
+        // client opens a data channel on every receiving connection it
+        // builds from an offer, and for a publisher without one that is,
+        // in the client's own comment, "an endless loop of
+        // renegotiations": it asks the hub for an update, the media
+        // server builds an offer with no data line, the browser answers
+        // and asks again — the card that never leaves "Connection could
+        // not be established". After the track, so the audio line comes
+        // first. The media server answers the line and gives every
+        // listener one of their own (Janus videoroom, publisher answer).
+        dataChannel = pc->createDataChannel(kPublisherDataLabel);
         // The config picks the first sequence number and timestamp at
         // random (RFC 3550); the timestamp then advances 960 ticks a
         // frame.
@@ -2287,6 +2332,26 @@ bool CallAdapter::EnsurePublisher(std::string* error) {
         return m_media && m_media->out && m_media->out->pc &&
                m_media->out->pc == selfRef.lock();
     };
+
+    // The seat never sends on the channel. Its state is logged because
+    // "open" is the receipt, in a live call, that the data path really
+    // came up between the seat and the media server; anything that
+    // arrives on it is dropped here instead of sitting in the library's
+    // receive queue.
+    dataChannel->onOpen([isLive]() {
+        if (isLive()) ALOG_INFO("calls", "Publisher data channel open");
+    });
+    dataChannel->onClosed([isLive]() {
+        if (isLive()) ALOG_INFO("calls", "Publisher data channel closed");
+    });
+    dataChannel->onMessage([isLive](rtc::message_variant data) {
+        if (!isLive()) return;
+        const size_t size =
+            std::visit([](const auto& bytes) { return bytes.size(); }, data);
+        ALOG_INFO("calls", "Publisher data channel note of "
+                              << size << " bytes — dropped");
+    });
+
     pc->onLocalDescription([this, isLive, sid](rtc::Description desc) {
         if (!isLive()) return;
         const std::string sdp(desc);
@@ -2346,8 +2411,9 @@ bool CallAdapter::EnsurePublisher(std::string* error) {
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 if (!m_media || !m_media->out) return;
-                node = SignalingClient::BuildPublisherCandidateData(
-                    m_media->out->sid, calls::EndOfCandidatesEnvelope());
+                // The hub's own message, as on the receiving side.
+                node = SignalingClient::BuildEndOfCandidatesData(
+                    m_media->out->sid);
             }
             ALOG_INFO("calls", "Publisher gathering complete");
             SendPublisherCandidate(node, "end-of-candidates");
@@ -2377,6 +2443,7 @@ bool CallAdapter::EnsurePublisher(std::string* error) {
     out->track = track;
     out->rtp = rtp;
     out->packetizer = packetizer;
+    out->dataChannel = dataChannel;
     out->sid = sid;
     out->builtAt = std::chrono::steady_clock::now();
     {

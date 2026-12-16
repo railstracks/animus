@@ -535,6 +535,144 @@ Json::Value OfferData() {
     return data;
 }
 
+// One m-line of an SDP: the line itself, the mid that names it, and
+// the attributes that follow it.
+struct SdpSection {
+    std::string mline;
+    std::string mid;
+    bool audio = false; // m=audio
+    bool data = false;  // m=application, a data channel
+    std::vector<std::string> attrs;
+};
+
+// The m-lines of an SDP, in their order.
+std::vector<SdpSection> SdpSections(const std::string& sdp) {
+    std::vector<SdpSection> sections;
+    std::string line;
+    std::istringstream iss(sdp);
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.compare(0, 2, "m=") == 0) {
+            SdpSection s;
+            s.mline = line;
+            s.audio = line.compare(0, 8, "m=audio ") == 0;
+            s.data = line.compare(0, 14, "m=application ") == 0;
+            sections.push_back(s);
+        } else if (!sections.empty() && line.compare(0, 2, "a=") == 0) {
+            if (line.compare(0, 6, "a=mid:") == 0) {
+                sections.back().mid = line.substr(6);
+            }
+            sections.back().attrs.push_back(line);
+        }
+    }
+    return sections;
+}
+
+// Whether a section carries an attribute that starts with this.
+bool SdpHas(const SdpSection& section, const char* prefix) {
+    const size_t n = std::string(prefix).size();
+    for (const auto& a : section.attrs) {
+        if (a.compare(0, n, prefix) == 0) return true;
+    }
+    return false;
+}
+
+// The mids an SDP bundles, as its a=group:BUNDLE line lists them.
+std::vector<std::string> SdpBundleMids(const std::string& sdp) {
+    std::vector<std::string> mids;
+    const std::string prefix = "a=group:BUNDLE ";
+    std::string line;
+    std::istringstream iss(sdp);
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.compare(0, prefix.size(), prefix) != 0) continue;
+        std::istringstream group(line.substr(prefix.size()));
+        std::string mid;
+        while (group >> mid) mids.push_back(mid);
+    }
+    return mids;
+}
+
+// The server's side of the transport under one m-line of the fake's
+// SDP: its own ICE and DTLS lines. `setup` is its DTLS role.
+std::string ServerTransport(const char* setup) {
+    return std::string(
+               "c=IN IP4 0.0.0.0\r\n"
+               "a=ice-ufrag:hubufrag\r\n"
+               "a=ice-pwd:hubpasswordhubpassword12\r\n"
+               "a=ice-options:trickle\r\n"
+               "a=fingerprint:sha-256 "
+               "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:"
+               "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n") +
+           setup;
+}
+
+// What the audio line and the data line of the fake's SDP carry.
+std::string SectionMedia(const SdpSection& s) {
+    if (s.audio) {
+        return "a=recvonly\r\n"
+               "a=rtcp-mux\r\n"
+               "a=rtpmap:111 opus/48000/2\r\n"
+               "a=fmtp:111 minptime=10;useinbandfec=1\r\n";
+    }
+    return "a=sctp-port:5000\r\n"
+           "a=max-message-size:262144\r\n";
+}
+
+std::string Joined(const std::vector<std::string>& parts) {
+    std::string out;
+    for (const auto& p : parts) {
+        if (!out.empty()) out += " ";
+        out += p;
+    }
+    return out;
+}
+
+std::string JoinMids(const std::vector<SdpSection>& sections) {
+    std::vector<std::string> mids;
+    for (const auto& s : sections) mids.push_back(s.mid);
+    return Joined(mids);
+}
+
+// Every SDP the fake sends: the same head, with the bundle line last.
+std::string SdpHead(const std::vector<SdpSection>& sections) {
+    return "v=0\r\n"
+           "o=- 0 0 IN IP4 127.0.0.1\r\n"
+           "s=-\r\n"
+           "t=0 0\r\n"
+           "a=group:BUNDLE " +
+           JoinMids(sections) + "\r\n";
+}
+
+// The media server's answer to an offer, as the fake sends it for the
+// seat's publisher: every section of the offer back, in its order and
+// under its own mid, each taking what the offer sends. The ICE and DTLS
+// lines are the server's own and no candidates follow, so the seat's
+// connection never completes — none of these tests need it to.
+std::string AnswerSdp(const std::string& offerSdp) {
+    const auto sections = SdpSections(offerSdp);
+    std::string out = SdpHead(sections);
+    for (const auto& s : sections) {
+        out += s.mline + "\r\n" + ServerTransport("a=setup:passive\r\n");
+        out += "a=mid:" + s.mid + "\r\n" + SectionMedia(s);
+    }
+    return out;
+}
+
+// The media server's re-offer of the seat's publisher, as the fake sends
+// it: the seat's own lines back under their mids, the server on the
+// receiving end of the audio, the data line kept. The ICE credentials
+// are the ones its answer carried, so nothing restarts.
+std::string ReOfferSdp(const std::string& offerSdp) {
+    const auto sections = SdpSections(offerSdp);
+    std::string out = SdpHead(sections);
+    for (const auto& s : sections) {
+        out += s.mline + "\r\n" + ServerTransport("a=setup:actpass\r\n");
+        out += "a=mid:" + s.mid + "\r\n" + SectionMedia(s);
+    }
+    return out;
+}
+
 // The marker: an offer that carries no SDP.
 Json::Value MarkerData() {
     Json::Value data(Json::objectValue);
@@ -597,6 +735,10 @@ struct SignalingFake {
     // #338: refuse the seat's own publisher offer with kRefusalCode, then
     // send the marker.
     void RefuseOffers() { refuseOffers_ = true; }
+    // Answer the seat's own publisher offer the way the media server
+    // does, from the seat's own session, then the marker: the seat then
+    // lets go of what it held for the answer.
+    void AnswerOffers() { answerOffers_ = true; }
 
     // #338: say twice that a publisher is in the call (participants
     // events), then the marker, and never deliver that publisher's
@@ -604,6 +746,16 @@ struct SignalingFake {
     // (the join, or the event) is a race: with one event a seat that
     // forgets its first ask may pass, with two it cannot.
     void PublisherEventsAfterRoom() { publisherEvents_ = true; }
+
+    // A frame the server sends later on the seat's current connection,
+    // the way the real hub delivers a media server's re-offer to the
+    // seat's own session. False when no connection is open.
+    bool SendToClient(const Json::Value& frame) {
+        const int fd = clientFd_.load();
+        if (fd < 0) return false;
+        SendFrame(fd, ToJson(frame));
+        return true;
+    }
 
     std::vector<Conn> Conns() const {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -669,7 +821,7 @@ private:
     // else is left alone.
     static void Script(int fd, const std::string& payload, int connNumber,
                        bool offerAfterRoom, bool refuseOffers,
-                       bool publisherEvents) {
+                       bool publisherEvents, bool answerOffers) {
         const Json::Value f = Parse(payload);
         if (!f.isObject() || !f["id"].isString()) return;
         const std::string type = StrAt(f, "type");
@@ -704,6 +856,23 @@ private:
             reply["error"]["code"] = kRefusalCode;
             reply["error"]["message"] = kRefusalMessage;
             SendFrame(fd, ToJson(reply));
+            SendFrame(fd, ToJson(MessageFrame(kMarkerSid, MarkerData())));
+        } else if (answerOffers && type == "message" &&
+                   f["message"].isObject() &&
+                   StrAt(f["message"]["data"], "type") == "offer" &&
+                   StrAt(f["message"]["data"], "roomType") == "video") {
+            // The media server's answer to the seat's publisher comes
+            // from the seat's own session, as the real hub sends it, and
+            // repeats the publisher id the seat chose.
+            Json::Value answer(Json::objectValue);
+            answer["type"] = "answer";
+            answer["roomType"] = "video";
+            answer["sid"] = StrAt(f["message"]["data"], "sid");
+            answer["payload"]["type"] = "answer";
+            answer["payload"]["sdp"] =
+                AnswerSdp(StrAt(f["message"]["data"]["payload"], "sdp"));
+            SendFrame(fd, ToJson(MessageFrame(
+                           "sigsess-" + std::to_string(connNumber), answer)));
             SendFrame(fd, ToJson(MessageFrame(kMarkerSid, MarkerData())));
         }
     }
@@ -792,7 +961,7 @@ private:
                     }
                     Script(fd, payload, static_cast<int>(index),
                            offerAfterRoom_.load(), refuseOffers_.load(),
-                           publisherEvents_.load());
+                           publisherEvents_.load(), answerOffers_.load());
                 }
             }
             if (closed) break;
@@ -817,6 +986,7 @@ private:
     std::atomic<bool> offerAfterRoom_{false};
     std::atomic<bool> refuseOffers_{false};
     std::atomic<bool> publisherEvents_{false};
+    std::atomic<bool> answerOffers_{false};
 };
 
 // ---------------------------------------------------------------------------
@@ -1991,6 +2161,353 @@ void ScenarioOfferAskedOnce() {
           "offer request: the leave closed the signaling connection");
 }
 
+// ---------------------------------------------------------------------------
+// #338: the end of the seat's candidates (third real call, Dec 15 2026).
+// The media server refuses a candidate that names no section, and the
+// seat ended its candidates with exactly that: an empty string. It is
+// the hub's own message now — what Talk's browsers send — read back
+// here from the wire, on both legs.
+// ---------------------------------------------------------------------------
+
+// The frames of a connection that carry a `message` whose data is of a
+// type, in wire order.
+std::vector<Json::Value> FramesOf(const SignalingFake::Conn& conn,
+                                  const char* type) {
+    std::vector<Json::Value> out;
+    for (const auto& text : conn.texts) {
+        const Json::Value frame = Parse(text);
+        if (StrAt(frame, "type") == "message" &&
+            StrAt(MessageData(frame), "type") == type) {
+            out.push_back(frame);
+        }
+    }
+    return out;
+}
+
+// What the seat sent on a connection to one session, as the hub routes
+// it: the candidate messages and the endOfCandidates message.
+struct TrickleTrace {
+    size_t candidates = 0; // candidate messages
+    size_t unnamed = 0;    // of them: naming no section (sdpMid, sdpMLineIndex)
+    size_t empty = 0;      // of them: carrying an empty candidate string
+    size_t ends = 0;       // endOfCandidates messages
+    size_t endAt = 0;      // wire position of the first of them
+    bool endLast = true;   // nothing for the session followed the first
+    Json::Value endFrame;  // the first of them, whole
+};
+
+TrickleTrace TraceTrickle(const SignalingFake::Conn& conn,
+                          const std::string& toSession) {
+    TrickleTrace t;
+    for (size_t i = 0; i < conn.texts.size(); ++i) {
+        const Json::Value frame = Parse(conn.texts[i]);
+        if (StrAt(frame, "type") != "message") continue;
+        if (StrAt(frame["message"]["recipient"], "sessionid") != toSession) {
+            continue;
+        }
+        const Json::Value d = MessageData(frame);
+        const std::string type = StrAt(d, "type");
+        if (type == "candidate") {
+            if (t.ends > 0) t.endLast = false;
+            ++t.candidates;
+            const Json::Value& c = d["payload"]["candidate"];
+            const bool namesSection =
+                c.isObject() && c["sdpMid"].isString() &&
+                c["sdpMLineIndex"].isIntegral() &&
+                c["sdpMLineIndex"].asInt() >= 0;
+            if (!namesSection) ++t.unnamed;
+            if (!c["candidate"].isString() ||
+                c["candidate"].asString().empty()) {
+                ++t.empty;
+            }
+        } else if (type == "endOfCandidates") {
+            if (t.ends == 0) {
+                t.endAt = i;
+                t.endFrame = frame;
+            }
+            ++t.ends;
+        }
+    }
+    return t;
+}
+
+// What both legs must show. `stream` is the id every message for the
+// leg repeats.
+void CheckEndOfCandidates(const std::string& label,
+                          const SignalingFake::Conn& conn,
+                          const std::string& toSession,
+                          const std::string& stream) {
+    const TrickleTrace t = TraceTrickle(conn, toSession);
+    check(t.ends == 1,
+          label + ": the seat ended its candidates once, in the hub's own "
+                  "message (the server saw " +
+              std::to_string(t.ends) + ")");
+    check(t.candidates > 0,
+          label + ": its candidates went out as well (the server saw " +
+              std::to_string(t.candidates) + ")");
+    check(t.unnamed == 0,
+          label + ": every candidate names its section, as the media server "
+                  "demands (" +
+              std::to_string(t.unnamed) + " did not)");
+    check(t.empty == 0,
+          label + ": no candidate message carries an empty string, the "
+                  "shape the media server refuses (" +
+              std::to_string(t.empty) + ")");
+    check(t.endLast, label + ": nothing for the stream followed it");
+    if (t.ends > 0) {
+        const Json::Value d = MessageData(t.endFrame);
+        check(StrAt(d, "sid") == stream &&
+                  StrAt(d, "roomType") == "video" && !d.isMember("payload"),
+              label + ": it repeats the stream's id and carries no candidate");
+    }
+}
+
+// #338, on the wire: the publisher's SDP is an audio line with a data
+// line after it, the two bundled, the data line offering an SCTP port.
+// With `like`, the mids are those of that SDP, in its order: the answer
+// to a re-offer names the sections the re-offer named.
+void CheckPublisherDataSection(const std::string& label,
+                               const std::string& sdp,
+                               const std::string& like = std::string()) {
+    const auto sections = SdpSections(sdp);
+    std::string seen;
+    for (const auto& s : sections) {
+        if (!seen.empty()) seen += " | ";
+        seen += s.mline;
+    }
+    check(sections.size() == 2 && sections[0].audio && sections[1].data,
+          label + ": an audio line, then a data line (the SDP has " +
+              std::to_string(sections.size()) + " m-lines: " + seen + ")");
+    if (sections.size() != 2) return;
+    check(!sections[0].mid.empty() && !sections[1].mid.empty() &&
+              sections[0].mid != sections[1].mid,
+          label + ": both lines are named, differently (mids \"" +
+              sections[0].mid + "\", \"" + sections[1].mid + "\")");
+    check(SdpHas(sections[1], "a=sctp-port:"),
+          label + ": the data line offers an SCTP port");
+    const auto bundle = SdpBundleMids(sdp);
+    check(bundle.size() == 2 && bundle[0] == sections[0].mid &&
+              bundle[1] == sections[1].mid,
+          label +
+              ": the two lines are bundled as the SDP orders them (bundle: " +
+              Joined(bundle) + ")");
+    if (like.empty()) return;
+    const auto wanted = SdpSections(like);
+    check(wanted.size() == 2 && wanted[0].mid == sections[0].mid &&
+              wanted[1].mid == sections[1].mid,
+          label + ": it names the same sections as the offer it answers");
+}
+
+// The sending leg: the hub answers the seat's publisher offer, so the
+// seat lets go of what it held — candidates, then the end of them.
+void ScenarioPublisherAnswered() {
+    std::cout << "\n-- #338: the hub answers the seat's offer: the end of its "
+                 "candidates is the hub's own message\n";
+    // Nothing listens at port 1 on loopback, so no phrase could be
+    // spoken; the publisher is still built at join.
+    Json::Value extra(Json::objectValue);
+    extra["tts_url"] = "http://127.0.0.1:1/tts";
+    Fixture f{"manual", {}, extra};
+    if (!f.started) {
+        check(false, "publisher answered: fixture up — " + f.startError);
+        return;
+    }
+    f.ws.AnswerOffers();
+    f.ocs.callJoinStatus = 200;
+    const size_t connIndex = f.ws.Conns().size();
+    std::string log;
+    std::string error;
+    bool joined = false;
+    bool handled = false;
+    {
+        // The answer is handled on the signaling thread, so its lines
+        // arrive after JoinCall returns: a capture that can be read while
+        // it is written to. The marker follows the answer; gathering may
+        // still have been running when the answer came.
+        SharedLogCapture capture;
+        joined = f.adapter.JoinCall("roomAnswered", &error);
+        handled = WaitUntil([&] { return Has(capture.str(), kMarkerLine); });
+        WaitUntil([&] {
+            const auto conns = f.ws.Conns();
+            return conns.size() > connIndex &&
+                   !FramesOf(conns[connIndex], "endOfCandidates").empty();
+        });
+        log = capture.str();
+    }
+    check(joined, "publisher answered: call.join reports success" +
+                          (error.empty() ? std::string() : " — " + error));
+    check(handled, "publisher answered: the offer and the answer were handled "
+                   "while the call lasted" +
+                       (handled ? std::string() : " — log: " + log));
+    check(Has(log, "Publisher gathering complete"),
+          "publisher answered: the seat gathered its candidates to the end");
+    check(!Has(log, "could not be applied"),
+          "publisher answered: the media server's answer was applied");
+    check(!Has(log, "The hub refused"),
+          "publisher answered: the hub refused nothing");
+
+    std::string offerSdp;
+    std::string publisherSid;
+    const auto conns = f.ws.Conns();
+    if (conns.size() != connIndex + 1) {
+        check(false, "publisher answered: one signaling connection for the join "
+                     "(got " +
+                     std::to_string(conns.size() - connIndex) + ")");
+    } else {
+        const auto& c = conns[connIndex];
+        const auto offers = PublisherOffers(c);
+        check(offers.size() == 1,
+              "publisher answered: the seat offered its publisher once (the "
+              "server saw " +
+              std::to_string(offers.size()) + ")");
+        if (offers.size() == 1) {
+            const Json::Value offer = MessageData(offers[0]);
+            offerSdp = StrAt(offer["payload"], "sdp");
+            publisherSid = StrAt(offer, "sid");
+            // #338: the publisher's offer carries a data section.
+            CheckPublisherDataSection("publisher answered", offerSdp);
+            CheckEndOfCandidates("publisher answered", c,
+                                 "sigsess-" + std::to_string(connIndex),
+                                 publisherSid);
+        }
+    }
+
+    // The media server re-offers the publisher, on the seat's own
+    // session. The publisher negotiates only when the adapter says so
+    // (auto-negotiation is off on it: EnsurePublisher), so the answer
+    // has to be asked for by the adapter — and it is.
+    const std::string ownSession = "sigsess-" + std::to_string(connIndex);
+    Json::Value reOffer(Json::objectValue);
+    reOffer["type"] = "offer";
+    reOffer["roomType"] = "video";
+    reOffer["sid"] = publisherSid;
+    reOffer["payload"]["type"] = "offer";
+    reOffer["payload"]["sdp"] = ReOfferSdp(offerSdp);
+    // Handled on the signaling thread; the marker says it was handled to
+    // the end. The answer is written by another thread still, so the
+    // wire is waited on apart (answersOnWire).
+    const auto reOfferRound = [&](const char* what) {
+        const std::string label(what);
+        SharedLogCapture capture;
+        check(f.ws.SendToClient(MessageFrame(ownSession, reOffer)),
+              label + ": the server sent the re-offer");
+        check(f.ws.SendToClient(MessageFrame(kMarkerSid, MarkerData())),
+              label + ": the server sent the marker after it");
+        const bool handledHere =
+            WaitUntil([&] { return Has(capture.str(), kMarkerLine); });
+        log = capture.str();
+        check(handledHere,
+              label + ": the re-offer was handled while the call lasted" +
+                  (handledHere ? std::string() : " — log: " + log));
+    };
+    const auto answersOnWire = [&]() -> size_t {
+        const auto now = f.ws.Conns();
+        return now.size() > connIndex
+                   ? FramesOf(now[connIndex], "answer").size()
+                   : 0;
+    };
+    check(answersOnWire() == 0,
+          "re-offer: no publisher answer on the wire before the re-offer");
+    reOfferRound("re-offer");
+    WaitUntil([&] { return answersOnWire() > 0; });
+    check(Has(log, "Publisher answer sent ("),
+          "re-offer: the seat answered the media server's re-offer" +
+              (Has(log, "Publisher answer sent (") ? std::string()
+                                                 : " — log: " + log));
+    check(!Has(log, "could not be applied or answered"),
+          "re-offer: the re-offer was applied");
+    check(!Has(log, "took the audio track away"),
+          "re-offer: the audio track survived the re-offer");
+    check(answersOnWire() == 1,
+          "re-offer: one answer on the wire (the server saw " +
+              std::to_string(answersOnWire()) + ")");
+    if (answersOnWire() == 1) {
+        const auto now = f.ws.Conns();
+        const Json::Value answer =
+            MessageData(FramesOf(now[connIndex], "answer")[0]);
+        check(StrAt(answer, "sid") == publisherSid &&
+                  StrAt(answer, "roomType") == "video",
+              "re-offer: the answer repeats the publisher's id");
+        CheckPublisherDataSection("re-offer answer",
+                                  StrAt(answer["payload"], "sdp"), offerSdp);
+    }
+    // The same re-offer a second time is a replay: no second answer.
+    reOfferRound("replay");
+    check(Has(log, "Duplicate publisher re-offer ignored"),
+          "replay: the seat logged the replay");
+    check(answersOnWire() == 1,
+          "replay: no second answer was sent (the server saw " +
+              std::to_string(answersOnWire()) + ")");
+
+    std::string leaveError;
+    check(f.adapter.LeaveCall(&leaveError),
+          "publisher answered: call.leave succeeds" +
+              (leaveError.empty() ? std::string() : " — " + leaveError));
+    check(WaitForClose(f, connIndex),
+          "publisher answered: the leave closed the signaling connection");
+}
+
+// The receiving leg: the fake offers a publisher, the seat answers, and
+// its own candidates end the same way.
+void ScenarioSubscriberEndOfCandidates() {
+    std::cout << "\n-- #338: on the receiving side, the end of the seat's "
+                 "candidates is the hub's own message too\n";
+    Fixture f{"manual"};
+    if (!f.started) {
+        check(false, "receiving side: fixture up — " + f.startError);
+        return;
+    }
+    f.ocs.callJoinStatus = 200;
+    f.ws.OfferAfterRoom();
+    const size_t connIndex = f.ws.Conns().size();
+    std::string log;
+    std::string error;
+    bool joined = false;
+    bool handled = false;
+    {
+        SharedLogCapture capture;
+        joined = f.adapter.JoinCall("roomEndIn", &error);
+        handled = WaitUntil([&] { return Has(capture.str(), kMarkerLine); });
+        WaitUntil([&] {
+            const auto conns = f.ws.Conns();
+            return conns.size() > connIndex &&
+                   !FramesOf(conns[connIndex], "endOfCandidates").empty();
+        });
+        log = capture.str();
+    }
+    check(joined, "receiving side: call.join reports success" +
+                          (error.empty() ? std::string() : " — " + error));
+    check(handled, "receiving side: the offer was handled while the call lasted" +
+                       (handled ? std::string() : " — log: " + log));
+    check(Has(log, "Gathering complete for " + kPublisherShort +
+                         " — end-of-candidates sent"),
+          "receiving side: the seat logged the end of its candidates as sent");
+
+    const auto conns = f.ws.Conns();
+    if (conns.size() != connIndex + 1) {
+        check(false, "receiving side: one signaling connection for the join (got " +
+                     std::to_string(conns.size() - connIndex) + ")");
+    } else {
+        const auto answers = FramesOf(conns[connIndex], "answer");
+        check(answers.size() == 1,
+              "receiving side: the seat answered the publisher's offer once (the "
+              "server saw " +
+              std::to_string(answers.size()) + ")");
+        if (!answers.empty()) {
+            CheckEndOfCandidates("receiving side", conns[connIndex],
+                                 kPublisherSid,
+                                 StrAt(MessageData(answers[0]), "sid"));
+        }
+    }
+
+    std::string leaveError;
+    check(f.adapter.LeaveCall(&leaveError),
+          "receiving side: call.leave succeeds" +
+              (leaveError.empty() ? std::string() : " — " + leaveError));
+    check(WaitForClose(f, connIndex),
+          "receiving side: the leave closed the signaling connection");
+}
+
 int main() {
     {
         Fixture f;
@@ -2022,6 +2539,11 @@ int main() {
     // #338: a publisher is asked for its offer once while that offer is
     // still on its way, on its own fixture.
     ScenarioOfferAskedOnce();
+
+    // #338: the seat ends its candidates in the hub's own message, on the
+    // sending leg (the fake answers its offer) and on the receiving one.
+    ScenarioPublisherAnswered();
+    ScenarioSubscriberEndOfCandidates();
 
     if (failures > 0) {
         std::cout << "CALL ADAPTER JOIN TESTS FAILED (" << failures << ")\n";
