@@ -128,14 +128,15 @@ webrtc VAD → bounded segmentation → chunked whisper_stt):
 - Latency: 0.61–0.87 s per ≤15 s chunk → utterance events land ~2 s after
   speech ends (1.2 s end-silence + STT). Phase 1 cadence budget holds.
 
-## Publish leg — the seat speaks (`say`, #338; built Dec 2026, gated offline, not yet heard live)
+## Publish leg — the seat speaks (`say`, #338; built Dec 2026, heard live 2026-12-16)
 
 The legs above bring speech in. The publish leg is the seat's own audio going
 out: one publisher peer connection per seat, offered to the seat's own
 session so the hub hands it to the media server, carrying text-to-speech.
-It is built and gated offline against a loopback fake hub. **It has not yet
-been heard in a live call** — read every line below as implemented, not
-proven.
+It is built and gated offline against a loopback fake hub, and was heard
+live on 2026-12-16, when the owner accepted it
+([#338](https://github.com/railstracks/animus/issues/338#issuecomment-7781848544)).
+What those calls did not exercise is implemented, not proven.
 
 **Config.** Two `calls` keys: `tts_url` (the TTS package's base URL) and the
 optional `tts_voice` (default `en_US-lessac-medium`). A channel with
