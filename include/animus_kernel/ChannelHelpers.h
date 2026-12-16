@@ -49,7 +49,9 @@ inline int64_t GetInt(const Json::Value& v, const std::string& key, int64_t def 
 inline bool IsMaskedChannelSecret(const std::string& key) {
     static const std::set<std::string> kMaskedSecrets = {
         "access_token", "app_password", "server_password", "client_secret",
-        "refresh_token", "api_key", "bot_token"};
+        "refresh_token", "api_key", "bot_token",
+        // Calls relay secrets (#361)
+        "turn_password", "internal_secret"};
     return kMaskedSecrets.count(key) != 0;
 }
 

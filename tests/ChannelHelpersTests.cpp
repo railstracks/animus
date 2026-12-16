@@ -724,6 +724,7 @@ void TestMergeChannelConfigUpdate() {
     std::cerr << "  TestMergeChannelConfigUpdate...";
     using channel_detail::MergeChannelConfigUpdate;
     using channel_detail::WithoutNullMembers;
+    using channel_detail::IsMaskedChannelSecret;
     const auto Obj = [](std::vector<std::pair<std::string, Json::Value>> items) {
         Json::Value v(Json::objectValue);
         for (const auto& kv : items) v[kv.first] = kv.second;
@@ -759,6 +760,34 @@ void TestMergeChannelConfigUpdate() {
     Assert(MergeChannelConfigUpdate(stored, Obj({{"app_password", "new-password"}}))["app_password"]
                .asString() == "new-password",
            "(f) a new secret value replaces the stored one");
+
+    // #361: the calls lane's relay secrets follow the same rule. The admin
+    // GET masks them, so a client that reads a channel and writes it back
+    // sends the mask: that has to mean "unchanged", never become the value.
+    Assert(IsMaskedChannelSecret("turn_password") && IsMaskedChannelSecret("internal_secret"),
+           "(j) #361: the relay secrets are masked-channel secrets");
+    Assert(!IsMaskedChannelSecret("turn_user"),
+           "(k) #361: turn_user is an identifier, not a secret");
+    {
+        const Json::Value relay = Obj({
+            {"turn_server", "turn.example.test"},
+            {"turn_user", "tuser"},
+            {"turn_password", "stored-turn-password"},
+            {"internal_secret", "stored-internal-secret"},
+        });
+        Assert(MergeChannelConfigUpdate(relay, Obj({{"turn_password", "***"}}))["turn_password"]
+                   .asString() == "stored-turn-password",
+               "(l) #361: an echoed mask keeps the stored TURN password");
+        Assert(MergeChannelConfigUpdate(relay, Obj({{"internal_secret", "***"}}))["internal_secret"]
+                   .asString() == "stored-internal-secret",
+               "(m) #361: an echoed mask keeps the stored internal secret");
+        Assert(MergeChannelConfigUpdate(relay, Obj({{"turn_password", ""}}))["turn_password"]
+                   .asString() == "stored-turn-password",
+               "(n) #361: a blank TURN password keeps the stored one");
+        Assert(MergeChannelConfigUpdate(relay, Obj({{"turn_password", "new-turn-password"}}))["turn_password"]
+                   .asString() == "new-turn-password",
+               "(o) #361: a new TURN password replaces the stored one");
+    }
 
     // The blank secret a form sends for a channel that never had one stays
     // blank, as the route did before #367.

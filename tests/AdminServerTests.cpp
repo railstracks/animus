@@ -2666,6 +2666,70 @@ int TestAdminServerAndAgentApi() {
         }
     }
 
+#ifdef ANIMUS_WITH_CALLS
+    // ===================================================================
+    // #361: the calls channel's relay secrets — turn_password and
+    // internal_secret — are masked by the admin GET like every other
+    // credential. turn_user is an identifier and stays in clear.
+    // ===================================================================
+    {
+        struct HttpResult {
+            bool sent;
+            int code;
+            std::string body;
+        };
+        const auto request = [&](const std::string& method, const std::string& path,
+                                 const std::string& jsonBody) {
+            HttpResult r;
+            r.code = 0;
+            r.sent = HttpRequest(config.admin.host, config.admin.port, method, path,
+                                 jsonBody, &r.code, &r.body);
+            return r;
+        };
+        const auto has = [](const HttpResult& r, const std::string& needle) {
+            return r.body.find(needle) != std::string::npos;
+        };
+        int failCode = 0;
+        std::string failMsg;
+        const auto check = [&](bool ok, int code, const std::string& what) {
+            if (!ok && failCode == 0) {
+                failCode = code;
+                failMsg = what;
+            }
+            return ok;
+        };
+        const std::string path = "/api/v1/channels/relay361";
+        const std::string create =
+            R"({"name":"relay361","type":"calls","enabled":false,"config":{"nextcloud_url":"https://cloud.example.test","username":"seat","app_password":"test-only-app-password","turn_server":"turn.example.test","turn_user":"tuser","turn_password":"test-only-turn-password","internal_secret":"test-only-internal-secret"}})";
+
+        HttpResult r = request("POST", "/api/v1/channels", create);
+        bool ok = check(r.sent, 3610, "the create request did not complete");
+        ok = ok && check(r.code == 201, 3611,
+                         "create returned " + std::to_string(r.code) + ": " + r.body);
+        r = request("GET", path, "");
+        ok = ok && check(r.sent && r.code == 200, 3612,
+                         "GET returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(has(r, "\"turn_password\":\"***\""), 3613,
+                         "turn_password is not masked: " + r.body);
+        ok = ok && check(has(r, "\"internal_secret\":\"***\""), 3614,
+                         "internal_secret is not masked: " + r.body);
+        ok = ok && check(has(r, "\"turn_user\":\"tuser\""), 3615,
+                         "turn_user is an identifier and must stay in clear: " + r.body);
+        ok = ok && check(!has(r, "test-only-turn-password"), 3616,
+                         "the TURN password is in the response in clear: " + r.body);
+        ok = ok && check(!has(r, "test-only-internal-secret"), 3617,
+                         "the internal secret is in the response in clear: " + r.body);
+        ok = ok && check(has(r, "\"app_password\":\"***\""), 3618,
+                         "app_password is still masked: " + r.body);
+
+        request("DELETE", path, "");
+        if (!ok) {
+            kernel.Stop();
+            return Fail(failCode, "#361 relay secrets in the admin GET: " + failMsg);
+        }
+    }
+#endif
+
     kernel.Stop();
 
     if (!std::filesystem::exists(cfgPath)) {

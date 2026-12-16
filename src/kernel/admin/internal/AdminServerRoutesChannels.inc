@@ -29,6 +29,9 @@
             if (config.isMember("server_password") && !config["server_password"].asString().empty()) config["server_password"] = "***";
             if (config.isMember("api_key") && !config["api_key"].asString().empty()) config["api_key"] = "***";
             if (config.isMember("bot_token") && !config["bot_token"].asString().empty()) config["bot_token"] = "***";
+            // #361: the calls lane's relay secrets
+            if (config.isMember("turn_password") && !config["turn_password"].asString().empty()) config["turn_password"] = "***";
+            if (config.isMember("internal_secret") && !config["internal_secret"].asString().empty()) config["internal_secret"] = "***";
             item["config"] = config;
 
             // Identity display
