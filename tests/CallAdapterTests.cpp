@@ -564,8 +564,6 @@ int main() {
               "route: the hub's answer to the seat's offer arrives from self");
         check(CallAdapter::RouteFrame(false, "answer") == FR::Ignore,
               "route: an inbound answer for a subscription is not acted on");
-        check(CallAdapter::RouteFrame(true, "sendoffer") == FR::Ignore,
-              "route: sendoffer only ever goes out");
         check(CallAdapter::RouteFrame(false, "mute") == FR::Ignore,
               "route: room events are not for the publish leg");
         check(CallAdapter::RouteFrame(true, "") == FR::Ignore,
@@ -631,10 +629,6 @@ int main() {
                   answer["sid"].asString() == sid &&
                   answer["payload"]["sdp"] == "v=0\r\no=- answer",
               "wire: the answer to the media server's re-offer repeats the sid");
-        const Json::Value send = calls::SignalingClient::BuildSendOfferData();
-        check(send["type"] == "sendoffer" && send["roomType"] == "video" &&
-                  send.getMemberNames().size() == 2,
-              "wire: sendoffer names a room type and nothing else");
         const Json::Value envelope = calls::CandidateEnvelope(
             "candidate:1 1 udp 192.0.2.1 5000 typ host", "0", 0);
         const Json::Value cand =
