@@ -853,8 +853,16 @@ void TestCallStatusVerb() {
                "#336 status reports in_call false on an armed seat, got: " + r.output);
         Assert(data.isMember("room") && data["room"].asString().empty(),
                "#336 status reports an empty room when no call is up, got: " + r.output);
-        Assert(data.isMember("can_say") && data["can_say"].asBool(),
-               "#336 status reports can_say true when tts_url is set, got: " + r.output);
+        // tts_url is set on this seat, and it is not in a call: `say`
+        // would be refused, so can_say is false. Until Dec 17 this field
+        // read the configuration alone, and a live call reported it true
+        // while say after say was refused.
+        Assert(data.isMember("can_say") && !data["can_say"].asBool(),
+               "#336 status reports can_say false on a seat that is not in "
+               "a call, though tts_url is set, got: " + r.output);
+        Assert(data.isMember("speaking") && !data["speaking"].asBool(),
+               "#336 status reports speaking false with nothing in flight, "
+               "got: " + r.output);
         Assert(!data.isMember("state") && !data.isMember("participants"),
                "#336 status carries no signaling state when no call is up, got: " + r.output);
     }

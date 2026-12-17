@@ -2106,6 +2106,127 @@ void ScenarioSayOfferRefused() {
 // still connecting, and the seat heard nothing for the whole call. The
 // fake never delivers the offer here, so the seat stays in that waiting
 // state for every trigger.
+void ScenarioStatusCanSay() {
+    std::cout << "\n-- #336: call.status says whether say would be accepted "
+                 "now, and whether a phrase is in flight\n";
+    // The hub neither refuses nor answers the seat's publisher offer, so a
+    // say that passes preflight waits for the publisher. It holds the
+    // one-at-a-time flag from that moment until it returns: the flag it
+    // holds while its frames go out.
+    Json::Value extra(Json::objectValue);
+    extra["tts_url"] = "http://127.0.0.1:1/tts";
+    const std::string phrase = "Held at the publisher wait";
+    const std::string sayLine =
+        "say: " + std::to_string(phrase.size()) + " characters";
+    Fixture f{"manual", {}, extra};
+    if (!f.started) {
+        check(false, "can_say: fixture up — " + f.startError);
+        return;
+    }
+    f.ocs.callJoinStatus = 200;
+    const size_t connIndex = f.ws.Conns().size();
+    std::string error;
+    // What a check prints when the three flags are not as expected.
+    const auto flags = [](const Json::Value& st) {
+        const auto one = [&st](const char* key) {
+            return std::string(key) +
+                   (st.isMember(key) ? (st[key].asBool() ? " true" : " false")
+                                     : " absent");
+        };
+        return one("in_call") + ", " + one("can_say") + ", " +
+               one("speaking");
+    };
+
+    // tts_url is set, and there is no call: say would be refused.
+    {
+        const Json::Value st = f.adapter.CallStatus();
+        check(!st["in_call"].asBool() && st.isMember("can_say") &&
+                  !st["can_say"].asBool() && st.isMember("speaking") &&
+                  !st["speaking"].asBool(),
+              "can_say: tts_url set and no call — can_say false, speaking "
+              "false, got " +
+              flags(st));
+    }
+
+    bool joined = false;
+    bool offered = false;
+    {
+        SharedLogCapture capture;
+        joined = f.adapter.JoinCall("roomCanSay", &error);
+        offered = WaitUntil(
+            [&] { return Has(capture.str(), "Publisher offer built ("); });
+    }
+    check(joined, "can_say: call.join succeeds" +
+                      (error.empty() ? std::string() : " — " + error));
+    check(offered, "can_say: the seat's publisher was offered at join");
+
+    // In a call with nothing in flight: say would be accepted. The
+    // publisher is still `offering` here, and is no condition: say brings
+    // it up, or waits for it, itself.
+    {
+        const Json::Value st = f.adapter.CallStatus();
+        check(st["in_call"].asBool() && st["can_say"].asBool() &&
+                  st.isMember("speaking") && !st["speaking"].asBool(),
+              "can_say: in a call, nothing in flight — can_say true, "
+              "speaking false, got " +
+              flags(st));
+    }
+
+    // A say in flight, on its own thread: it takes the flag, passes
+    // preflight, and waits for the publisher that never comes up.
+    bool said = true;
+    std::string sayError;
+    bool entered = false;
+    std::thread speaker;
+    {
+        // In place before the thread starts: the line is written as soon
+        // as the flag is taken, and it is the thread's last line until the
+        // call ends.
+        SharedLogCapture capture;
+        speaker = std::thread(
+            [&] { said = f.adapter.SayCall(phrase, &sayError); });
+        entered = WaitUntil([&] { return Has(capture.str(), sayLine); });
+    }
+    if (entered) {
+        const Json::Value st = f.adapter.CallStatus();
+        check(st["in_call"].asBool() && st.isMember("can_say") &&
+                  !st["can_say"].asBool() && st.isMember("speaking") &&
+                  st["speaking"].asBool(),
+              "can_say: a say in flight — can_say false, speaking true, "
+              "got " +
+              flags(st));
+        std::string second;
+        check(!f.adapter.SayCall("A second phrase", &second) &&
+                  Has(second, "already speaking"),
+              "can_say: and say itself is refused while the phrase is in "
+              "flight — " +
+              second);
+    } else {
+        check(false, "can_say: the say never took the flag (no '" + sayLine +
+                         "' line within 5 s)");
+    }
+
+    // The call's end releases the say, and the flag with it.
+    check(f.adapter.LeaveCall(&error),
+          "can_say: call.leave succeeds with a phrase held" +
+              (error.empty() ? std::string() : " — " + error));
+    if (speaker.joinable()) speaker.join();
+    check(!said && Has(sayError, "the call ended while the publisher was "
+                                 "coming up"),
+          "can_say: the held say returned when the call ended — " + sayError);
+    check(WaitForClose(f, connIndex),
+          "can_say: the leave closed the signaling connection");
+    {
+        const Json::Value st = f.adapter.CallStatus();
+        check(!st["in_call"].asBool() && st.isMember("can_say") &&
+                  !st["can_say"].asBool() && st.isMember("speaking") &&
+                  !st["speaking"].asBool(),
+              "can_say: after the leave — can_say false, speaking false, "
+              "got " +
+              flags(st));
+    }
+}
+
 void ScenarioOfferAskedOnce() {
     std::cout << "\n-- offer request: the publisher is asked once while its "
                  "offer is still on its way\n";
@@ -2535,6 +2656,10 @@ int main() {
 
     // #338: the hub will not have the seat's publisher, on its own fixture.
     ScenarioSayOfferRefused();
+
+    // #336: call.status answers from the state say is refused on, on its
+    // own fixture.
+    ScenarioStatusCanSay();
 
     // #338: a publisher is asked for its offer once while that offer is
     // still on its way, on its own fixture.

@@ -555,6 +555,10 @@ private:
     bool EnsurePublisher(std::string* error);
     // Blocks (bounded) until the publisher's transport is up.
     bool WaitForPublisher(std::string* error);
+    // The state `say` needs besides its text — the seat is in a call, and
+    // the channel has a TTS service — read under m_mutex. One reading
+    // for the refusal and for `status`, so the two cannot disagree.
+    void SayStateLocked(bool* inCall, bool* ttsConfigured) const;
     bool SendVoiceFrame(const std::vector<uint8_t>& packet);
     bool CallLive() const;
 
