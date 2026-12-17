@@ -133,13 +133,6 @@ public:
     /// entry, per Phase 0 leg 2). Returns false if not Joined.
     bool RequestOffer(const std::string& session_id);
 
-    /// The publisher's counterpart (#338): ask the hub to build the
-    /// subscriber for our publisher on the listener's side and offer
-    /// to it (`sendoffer`). No SDP travels — the media server offers.
-    /// Returns false if not Joined.
-    bool SendOffer(const std::string& session_id,
-                   std::string* request_id = nullptr);
-
     /// Replace the hello-v2 token at runtime (adapter refreshes it on
     /// expiry; the next hello attempt uses the new value). Thread-safe;
     /// no-op in Internal mode.
@@ -205,11 +198,6 @@ public:
     /// to its own session the same way.
     static Json::Value BuildPublisherAnswerData(const std::string& sdp,
                                                 const std::string& sid);
-
-    /// A `sendoffer` to a listener: a stream type and nothing else. The
-    /// hub builds the subscriber on the listener's side, and the media
-    /// server offers to it from the seat's session.
-    static Json::Value BuildSendOfferData();
 
     /// A trickle candidate for the seat's own publisher, addressed to its
     /// own session the same way. `envelope` is a SignalingWire.h

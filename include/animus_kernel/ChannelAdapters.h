@@ -546,9 +546,6 @@ private:
                                 const std::string& what);
     // Stage change for the call's publisher; wakes whoever waits on it.
     void SetPublisherStage(PublisherStage stage, const std::string& failure);
-    // sendoffer to every in-call listener that has not had one (the
-    // publisher's counterpart of RequestOffersFromInCall).
-    void NotifyListeners();
     // True when the call has a publisher, building one when it has none.
     // Never fails a join: `say` is where a publisher that will not come
     // up is reported.

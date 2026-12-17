@@ -672,11 +672,6 @@ bool SignalingClient::RequestOffer(const std::string& session_id) {
     return SendToSession(session_id, data);
 }
 
-bool SignalingClient::SendOffer(const std::string& session_id,
-                                std::string* request_id) {
-    return SendToSession(session_id, BuildSendOfferData(), request_id);
-}
-
 Json::Value SignalingClient::BuildPublisherOfferData(const std::string& sdp,
                                                      const std::string& sid) {
     Json::Value data;
@@ -696,13 +691,6 @@ Json::Value SignalingClient::BuildPublisherAnswerData(const std::string& sdp,
     data["sid"] = sid;
     data["payload"]["type"] = "answer";
     data["payload"]["sdp"] = sdp;
-    return data;
-}
-
-Json::Value SignalingClient::BuildSendOfferData() {
-    Json::Value data;
-    data["type"] = "sendoffer";
-    data["roomType"] = "video";
     return data;
 }
 

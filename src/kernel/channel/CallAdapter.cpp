@@ -660,7 +660,6 @@ struct CallAdapter::MediaState {
     std::unique_ptr<Out> out;
     PublisherStage stage = PublisherStage::None;
     std::string stageFailure;          // set when the stage is Failed
-    std::set<std::string> notified;    // listeners already sent a sendoffer
 };
 
 bool CallAdapter::JoinCall(const std::string& roomToken, std::string* error) {
@@ -1110,8 +1109,6 @@ void CallAdapter::HandleSignalFrame(const Json::Value& frame) {
         // Participants changed under us (publisher joined/toggled after
         // our join snapshot): re-request offers from in-call seats.
         RequestOffersFromInCall();
-        // #338: and a publisher that is up tells whoever is new.
-        NotifyListeners();
         return;
     }
     if (type == "error") {
@@ -1994,55 +1991,13 @@ void CallAdapter::HandleHubError(const Json::Value& frame) {
         SetPublisherStage(PublisherStage::Failed,
                           "the hub refused the seat's answer to the media "
                           "server's re-offer (" + code + ")");
-    } else if (what != "sendoffer" && code != "processing_failed") {
+    } else if (code != "processing_failed") {
         // A candidate the hub would not take at all: its publisher is
         // gone, or the seat may no longer publish. (processing_failed on
         // one candidate is the media server's to log.)
         SetPublisherStage(PublisherStage::Failed,
                           "the hub refused the publisher's candidates (" +
                               code + ")");
-    }
-}
-
-void CallAdapter::NotifyListeners() {
-    std::vector<std::string> toTell;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (!m_client || !m_media ||
-            m_media->stage != PublisherStage::Ready) {
-            return;
-        }
-        const std::string mySid = m_client->session_id();
-        for (const auto& p : m_client->participants()) {
-            if (p.in_call == 0 || p.session_id == mySid ||
-                m_media->notified.count(p.session_id)) {
-                continue;
-            }
-            toTell.push_back(p.session_id);
-        }
-    }
-    for (const auto& listener : toTell) {
-        std::string id;
-        bool queued = false;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (!m_client) return;
-            queued = m_client->SendOffer(listener, &id);
-            // Tagged under the same lock the hub's refusal is read with,
-            // as the publish leg's own requests are.
-            if (queued) TagRequestIn(m_requestTags, id, "sendoffer");
-        }
-        if (!queued) {
-            ALOG_WARNING("calls", "sendoffer to a listener not sent (signaling "
-                                     "is not joined)");
-            continue;
-        }
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (m_media) m_media->notified.insert(listener);
-        }
-        ALOG_INFO("calls", "sendoffer to " << listener.substr(0, 8)
-                  << ": the seat's audio is being published");
     }
 }
 
@@ -2434,8 +2389,12 @@ bool CallAdapter::EnsurePublisher(std::string* error) {
         if (!isLive()) return;
         ALOG_INFO("calls", "Publisher connection " << PcStateName(s));
         if (s == rtc::PeerConnection::State::Connected) {
+            // #387: the seat tells no one here. A browser asks the server
+            // for the seat's stream by itself; a notice from the seat on
+            // top of that request made the server join the browser's
+            // subscription twice, and the browser dropped the connection
+            // it was building.
             SetPublisherStage(PublisherStage::Ready, "");
-            NotifyListeners();
         } else if (s == rtc::PeerConnection::State::Failed) {
             SetPublisherStage(PublisherStage::Failed,
                               "the publisher's transport failed (ICE)");
