@@ -26,6 +26,7 @@
 
 #include <json/json.h>
 #include <openssl/sha.h>
+#include <rtc/rtc.hpp>  // #387: the media server's side of the publisher
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -38,8 +39,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <streambuf>
@@ -681,13 +684,13 @@ Json::Value MarkerData() {
 }
 
 // What the signaling server sends when the room's in-call list changes
-// (#338) — the shape SignalingClient reads: one user, in call.
-Json::Value ParticipantsEvent() {
+// (#338) — the shape SignalingClient reads: one user, `sid`, in call.
+Json::Value ParticipantsEvent(const std::string& sid = kPublisherSid) {
     Json::Value frame(Json::objectValue);
     frame["type"] = "event";
     frame["event"]["target"] = "participants";
     Json::Value user(Json::objectValue);
-    user["sessionId"] = kPublisherSid;
+    user["sessionId"] = sid;
     user["userId"] = "publisher";
     user["inCall"] = 1;
     frame["event"]["update"]["users"].append(user);
@@ -747,12 +750,27 @@ struct SignalingFake {
     // forgets its first ask may pass, with two it cannot.
     void PublisherEventsAfterRoom() { publisherEvents_ = true; }
 
+    // #387: what the seat sends for its own publisher — its offer, its
+    // candidates, the end of them — is handed to `onData` (the frame's
+    // `data` node) instead of being answered by hand. What answers is
+    // then the scenario's to play: a peer connection taking the offer
+    // connects with the seat's, and the publisher comes up. A nullptr
+    // hands nothing over.
+    void PublisherLegTo(std::function<void(const Json::Value&)> onData) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        publisherLegTo_ = std::move(onData);
+    }
+
     // A frame the server sends later on the seat's current connection,
     // the way the real hub delivers a media server's re-offer to the
     // seat's own session. False when no connection is open.
     bool SendToClient(const Json::Value& frame) {
         const int fd = clientFd_.load();
         if (fd < 0) return false;
+        // #387: a frame now leaves from more than one thread (a
+        // scenario's own, and a peer connection's callbacks): one at a
+        // time, or two frames could interleave on the socket.
+        std::lock_guard<std::mutex> lock(sendMutex_);
         SendFrame(fd, ToJson(frame));
         return true;
     }
@@ -877,6 +895,34 @@ private:
         }
     }
 
+    // #387: `payload` is a text frame the seat sent. For its own
+    // publisher — an offer, a candidate or the end of them — it goes on
+    // to the scenario's media server, when there is one, and outside
+    // mutex_: what that side sends back is read by this very loop. An
+    // ask for another session's offer names the same room type and is
+    // not the publisher's: it stays here.
+    void HandToMediaSide(const std::string& payload) {
+        std::function<void(const Json::Value&)> to;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            to = publisherLegTo_;
+        }
+        if (!to) return;
+        const Json::Value frame = Parse(payload);
+        if (!frame.isObject() || StrAt(frame, "type") != "message" ||
+            !frame["message"].isObject()) {
+            return;
+        }
+        const Json::Value& data = frame["message"]["data"];
+        const std::string type = StrAt(data, "type");
+        if (StrAt(data, "roomType") != "video") return;
+        if (type != "offer" && type != "candidate" &&
+            type != "endOfCandidates") {
+            return;
+        }
+        to(data);
+    }
+
     void ClientLoop(int fd, size_t index) {
         // Close exactly once: whoever wins the compare-and-exchange closes.
         auto drop = [this, fd] {
@@ -962,6 +1008,7 @@ private:
                     Script(fd, payload, static_cast<int>(index),
                            offerAfterRoom_.load(), refuseOffers_.load(),
                            publisherEvents_.load(), answerOffers_.load());
+                    HandToMediaSide(payload);
                 }
             }
             if (closed) break;
@@ -987,6 +1034,9 @@ private:
     std::atomic<bool> refuseOffers_{false};
     std::atomic<bool> publisherEvents_{false};
     std::atomic<bool> answerOffers_{false};
+    // #387: read under mutex_, called without it, on the reading thread.
+    std::function<void(const Json::Value&)> publisherLegTo_;
+    std::mutex sendMutex_; // one frame at a time on the seat's socket
 };
 
 // ---------------------------------------------------------------------------
@@ -2629,6 +2679,283 @@ void ScenarioSubscriberEndOfCandidates() {
           "receiving side: the leave closed the signaling connection");
 }
 
+// ---------------------------------------------------------------------------
+// #387: the seat's publisher, up for real.
+// The answer the fake builds by hand names an address nothing listens at,
+// so in the scenarios above the publisher never connects, and what the
+// seat does when it connects is never reached. Here a second peer
+// connection, in this process, plays the media server: the fake hands it
+// what the seat sends for its publisher, it answers, and its candidates
+// go back through the fake. The two connect, the publisher comes up, and
+// the wire says what left the seat — as it came up, and as a listener
+// joined the call after.
+// ---------------------------------------------------------------------------
+
+// Where the m-line `mid` sits in an SDP, counted from 0 — the index a
+// candidate message carries for it. -1 when the SDP has no such m-line.
+int MlineIndexOf(const std::string& sdp, const std::string& mid) {
+    const auto sections = SdpSections(sdp);
+    for (size_t i = 0; i < sections.size(); ++i) {
+        if (sections[i].mid == mid) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+// How many times `needle` is in `haystack`.
+size_t Count(const std::string& haystack, const std::string& needle) {
+    size_t n = 0;
+    for (size_t at = haystack.find(needle); at != std::string::npos;
+         at = haystack.find(needle, at + needle.size())) {
+        ++n;
+    }
+    return n;
+}
+
+// A listener that joins the call once the seat's publisher is up, and
+// the first 8 characters the seat prints of it.
+const std::string kLateListenerSid = "browser-two-session";
+const std::string kLateListenerShort = "browser-";
+
+// #387, on the wire: the seat's publisher connects, and no notice
+// leaves the seat — not as it comes up, with a listener already in the
+// call, and not as a listener joins after.
+void ScenarioNoPublisherNotice() {
+    std::cout << "\n-- #387: the publisher connects for real, and no notice "
+                 "leaves the seat — as it comes up, or as a listener joins "
+                 "after\n";
+    // Nothing listens at port 1 on loopback, so no phrase could be
+    // spoken; the publisher is still built at join.
+    Json::Value extra(Json::objectValue);
+    extra["tts_url"] = "http://127.0.0.1:1/tts";
+    Fixture f{"manual", {}, extra};
+    if (!f.started) {
+        check(false, "no notice: fixture up — " + f.startError);
+        return;
+    }
+    f.ocs.callJoinStatus = 200;
+    const size_t connIndex = f.ws.Conns().size();
+    const std::string ownSession = "sigsess-" + std::to_string(connIndex);
+    // A listener in the call from the moment the seat joins it, as the
+    // browser was in the sixth call: the seat asks for its stream, and
+    // no offer ever comes.
+    f.ws.PublisherEventsAfterRoom();
+
+    // The media server's side of the seat's publisher. The fake calls
+    // into it from the thread that reads the seat's socket, and the
+    // library from its own threads: what they share is under `mutex`,
+    // which is never held through a call into the library. `live` tells
+    // the library's callbacks the side is being taken down.
+    struct MediaSide {
+        std::mutex mutex;
+        std::string publisherSid; // the id the seat's offer named
+        std::string offerSdp;     // that offer, for its m-lines
+        std::string failure;      // what this side could not take
+    };
+    MediaSide media;
+    auto live = std::make_shared<std::atomic<bool>>(true);
+    auto server = std::make_shared<rtc::PeerConnection>(rtc::Configuration{});
+    // The answer, as the hub delivers it: from the seat's own session,
+    // under the publisher's id.
+    server->onLocalDescription(
+        [&f, &media, ownSession, live](rtc::Description d) {
+            if (!live->load() ||
+                d.type() != rtc::Description::Type::Answer) {
+                return;
+            }
+            Json::Value answer(Json::objectValue);
+            answer["type"] = "answer";
+            answer["roomType"] = "video";
+            {
+                std::lock_guard<std::mutex> lock(media.mutex);
+                answer["sid"] = media.publisherSid;
+            }
+            answer["payload"]["type"] = "answer";
+            answer["payload"]["sdp"] = std::string(d);
+            f.ws.SendToClient(MessageFrame(ownSession, answer));
+        });
+    // Its candidates, in the hub's shape: the candidate and its m-line.
+    server->onLocalCandidate(
+        [&f, &media, ownSession, live](rtc::Candidate c) {
+            if (!live->load()) return;
+            Json::Value data(Json::objectValue);
+            data["type"] = "candidate";
+            data["roomType"] = "video";
+            {
+                std::lock_guard<std::mutex> lock(media.mutex);
+                data["sid"] = media.publisherSid;
+                data["payload"]["candidate"]["candidate"] = c.candidate();
+                data["payload"]["candidate"]["sdpMid"] = c.mid();
+                data["payload"]["candidate"]["sdpMLineIndex"] =
+                    MlineIndexOf(media.offerSdp, c.mid());
+            }
+            f.ws.SendToClient(MessageFrame(ownSession, data));
+        });
+    // And the end of them, in the hub's own message.
+    server->onGatheringStateChange(
+        [&f, &media, ownSession, live](rtc::PeerConnection::GatheringState g) {
+            if (g != rtc::PeerConnection::GatheringState::Complete ||
+                !live->load()) {
+                return;
+            }
+            Json::Value data(Json::objectValue);
+            data["type"] = "endOfCandidates";
+            data["roomType"] = "video";
+            {
+                std::lock_guard<std::mutex> lock(media.mutex);
+                data["sid"] = media.publisherSid;
+            }
+            f.ws.SendToClient(MessageFrame(ownSession, data));
+        });
+    f.ws.PublisherLegTo([&](const Json::Value& data) {
+        const std::string type = StrAt(data, "type");
+        if (type == "offer") {
+            std::string sdp;
+            {
+                std::lock_guard<std::mutex> lock(media.mutex);
+                media.publisherSid = StrAt(data, "sid");
+                sdp = StrAt(data["payload"], "sdp");
+                media.offerSdp = sdp;
+            }
+            try {
+                // The library answers an offer by itself: the answer
+                // leaves through onLocalDescription above.
+                server->setRemoteDescription(rtc::Description(sdp, "offer"));
+            } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> lock(media.mutex);
+                media.failure =
+                    std::string("the seat's offer was not taken: ") + e.what();
+            }
+        } else if (type == "candidate") {
+            const Json::Value& c = data["payload"]["candidate"];
+            // An empty candidate is the end of the seat's: nothing to add.
+            if (!c.isObject() || !c["candidate"].isString() ||
+                c["candidate"].asString().empty()) {
+                return;
+            }
+            try {
+                server->addRemoteCandidate(rtc::Candidate(
+                    c["candidate"].asString(), StrAt(c, "sdpMid")));
+            } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> lock(media.mutex);
+                media.failure = std::string("a candidate of the seat's was "
+                                            "not taken: ") +
+                                e.what();
+            }
+        }
+    });
+
+    std::string log;
+    std::string error;
+    std::string mediaFailure;
+    bool joined = false;
+    bool listenerKnown = false;
+    bool up = false;
+    bool lateHandled = false;
+    size_t offers = 0;
+    size_t requests = 0;
+    size_t noticesAtUp = 0;
+    size_t noticesAfter = 0;
+    {
+        // The answer, the publisher's stages and the late event are all
+        // handled off the joining thread: a capture that can be read
+        // while it is written to.
+        SharedLogCapture capture;
+        joined = f.adapter.JoinCall("roomNoNotice", &error);
+        // The listener's events came right after the room, before the
+        // publisher was built; the marker after them says they were
+        // handled to the end.
+        listenerKnown =
+            WaitUntil([&] { return Has(capture.str(), kMarkerLine); });
+        // The publisher's stages are logged from the library's threads.
+        up = WaitUntil([&] {
+            return Has(capture.str(), "Publisher answered -> ready");
+        }, 10000ms);
+        // Whatever the seat sends as the publisher comes up is queued by
+        // the thread that logged the stage: given time to reach the
+        // server before the wire is read.
+        std::this_thread::sleep_for(300ms);
+        {
+            const auto conns = f.ws.Conns();
+            if (conns.size() > connIndex) {
+                offers = PublisherOffers(conns[connIndex]).size();
+                noticesAtUp = FramesOf(conns[connIndex], "sendoffer").size();
+            }
+        }
+        // A listener joins the call now, the publisher being up. The
+        // marker after the event says it was handled to the end, on the
+        // thread that handles it — as the marker is.
+        const size_t marks = Count(capture.str(), kMarkerLine);
+        const bool sent =
+            f.ws.SendToClient(ParticipantsEvent(kLateListenerSid)) &&
+            f.ws.SendToClient(MessageFrame(kMarkerSid, MarkerData()));
+        lateHandled = sent && WaitUntil([&] {
+            return Count(capture.str(), kMarkerLine) > marks;
+        });
+        std::this_thread::sleep_for(300ms);
+        {
+            const auto conns = f.ws.Conns();
+            if (conns.size() > connIndex) {
+                noticesAfter = FramesOf(conns[connIndex], "sendoffer").size();
+                requests = OfferRequestsTo(conns[connIndex], kLateListenerSid);
+            }
+        }
+        log = capture.str();
+    }
+    {
+        std::lock_guard<std::mutex> lock(media.mutex);
+        mediaFailure = media.failure;
+    }
+
+    check(joined, "no notice: call.join reports success" +
+                      (error.empty() ? std::string() : " — " + error));
+    check(listenerKnown,
+          "no notice: the listener was in the call before the publisher "
+          "was built" +
+              (listenerKnown ? std::string() : " — log: " + log));
+    check(up, "no notice: the publisher came up — the media server took "
+              "its offer, and the two connected" +
+                  (up ? std::string()
+                      : " — stages: " + StageLines(log) +
+                            "; the media server's side: " +
+                            (mediaFailure.empty() ? "nothing refused"
+                                                  : mediaFailure)));
+    check(!Has(log, "The hub refused"), "no notice: the hub refused nothing");
+    check(offers == 1, "no notice: the seat offered its publisher once (the "
+                       "server saw " +
+                           std::to_string(offers) + ")");
+    check(noticesAtUp == 0,
+          "no notice: nothing went to the listener in the call as the "
+          "publisher came up (the server saw " +
+              std::to_string(noticesAtUp) + " sendoffer)");
+    check(lateHandled,
+          "no notice: the late listener's event was handled while the call "
+          "lasted" +
+              (lateHandled ? std::string() : " — log: " + log));
+    check(Has(log, "Requesting offer from " + kLateListenerShort) &&
+              requests >= 1,
+          "no notice: the seat still asked for the late listener's stream "
+          "(the server saw " +
+              std::to_string(requests) + " requestoffer)");
+    check(noticesAfter == 0,
+          "no notice: nothing went to the listener that joined after the "
+          "publisher was up (the server saw " +
+              std::to_string(noticesAfter) + " sendoffer)");
+    check(!Has(log, "the seat's audio is being published"),
+          "no notice: the seat logged no notice");
+
+    std::string leaveError;
+    check(f.adapter.LeaveCall(&leaveError),
+          "no notice: call.leave succeeds" +
+              (leaveError.empty() ? std::string() : " — " + leaveError));
+    check(WaitForClose(f, connIndex),
+          "no notice: the leave closed the signaling connection");
+
+    // The media server's side goes once the seat has left.
+    live->store(false);
+    f.ws.PublisherLegTo(nullptr);
+    server.reset();
+}
+
 int main() {
     {
         Fixture f;
@@ -2669,6 +2996,10 @@ int main() {
     // sending leg (the fake answers its offer) and on the receiving one.
     ScenarioPublisherAnswered();
     ScenarioSubscriberEndOfCandidates();
+
+    // #387: the publisher connects for real, and no notice leaves the
+    // seat — as it comes up, and as a listener joins after.
+    ScenarioNoPublisherNotice();
 
     if (failures > 0) {
         std::cout << "CALL ADAPTER JOIN TESTS FAILED (" << failures << ")\n";

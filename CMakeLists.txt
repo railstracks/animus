@@ -983,8 +983,10 @@ if(ANIMUS_BUILD_TESTS)
         tests/CallAdapterJoinTests.cpp
       )
       find_package(OpenSSL REQUIRED)
+      # #387: one scenario answers the seat's publisher offer with a peer
+      # connection of its own, playing the media server.
       target_link_libraries(animus_call_adapter_join_tests PRIVATE
-        animus_kernel jsoncpp_lib OpenSSL::Crypto)
+        animus_kernel jsoncpp_lib OpenSSL::Crypto datachannel)
       target_include_directories(animus_call_adapter_join_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${JSONCPP_INCLUDE_DIRS}
