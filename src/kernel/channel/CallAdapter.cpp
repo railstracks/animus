@@ -1056,7 +1056,16 @@ Json::Value CallAdapter::CallStatus() const {
                 out["publisher_error"] = m_media->stageFailure;
         }
     }
-    out["can_say"] = !GetString(m_config, "tts_url").empty();
+    // #336: whether `say` would be accepted now, and whether a phrase is
+    // in flight. Decided on the state the refusal is decided on: until
+    // Dec 17 this was the configuration alone, and a live call reported
+    // true while say after say was refused.
+    bool inCall = false;
+    bool ttsConfigured = false;
+    SayStateLocked(&inCall, &ttsConfigured);
+    const bool speaking = m_saying.load();
+    out["speaking"] = speaking;
+    out["can_say"] = !speaking && inCall && ttsConfigured;
     return out;
 }
 
@@ -2524,6 +2533,11 @@ bool CallAdapter::SendVoiceFrame(const std::vector<uint8_t>& packet) {
     return true;
 }
 
+void CallAdapter::SayStateLocked(bool* inCall, bool* ttsConfigured) const {
+    *inCall = m_client && m_media;
+    *ttsConfigured = !GetString(m_config, "tts_url").empty();
+}
+
 bool CallAdapter::SayCall(const std::string& text, std::string* error) {
     // One phrase at a time, and none queued: a second caller is told no.
     bool expected = false;
@@ -2542,9 +2556,8 @@ bool CallAdapter::SayCall(const std::string& text, std::string* error) {
     std::string voice;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        inCall = m_client && m_media;
+        SayStateLocked(&inCall, &ttsConfigured);
         ttsUrl = GetString(m_config, "tts_url");
-        ttsConfigured = !ttsUrl.empty();
         voice = GetString(m_config, "tts_voice");
     }
     const std::string phrase = TrimCopy(text);

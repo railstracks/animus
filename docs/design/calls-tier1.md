@@ -141,7 +141,10 @@ What those calls did not exercise is implemented, not proven.
 **Config.** Two `calls` keys: `tts_url` (the TTS package's base URL) and the
 optional `tts_voice` (default `en_US-lessac-medium`). A channel with
 `tts_url` can speak; one without it listens only. The `status` action
-reports `can_say`, the `publisher` stage, and `publisher_error` once the
+reports `can_say`: whether `say` would be accepted now, which takes no
+phrase in flight, the seat in a call, and `tts_url` set. `speaking` says
+that a phrase is in flight, the one of the three that clears by itself.
+The `publisher` stage is reported too, and `publisher_error` once the
 stage has failed.
 
 **Stages.** `none → offering → answered → ready`, or `failed`. The publisher
