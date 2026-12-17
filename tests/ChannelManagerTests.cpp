@@ -257,6 +257,102 @@ void TestChannelConfigSecretStrip() {
            "stripped channel re-merges its credential on load");
 }
 
+#ifdef ANIMUS_WITH_CALLS
+// ============================================================================
+// #361: the calls channel's relay secrets survive a restart. turn_password
+// and internal_secret are credential-shaped, so the scrub already strips
+// them from the channel.<name>.config row. They were not in
+// ChannelCredentialKeys(), so nothing mirrored them and nothing merged them
+// back: typed, then gone at the next reload (seen live Dec 3 on Devex:
+// turn_user still there, turn_password gone). app_password is the control:
+// it already came back.
+// ============================================================================
+void TestCallsRelaySecretsSurviveReload() {
+    std::cout << "[#361] calls relay secrets: scrubbed, mirrored, merged back on load\n";
+    HttpClient http;
+    std::remove("/tmp/animus_channel_mgr_tests_361.db");
+    SqliteDataStore dataStore("/tmp/animus_channel_mgr_tests_361.db");
+    AgentConfigStore configStore(&dataStore);
+    ChannelManager manager(http, &configStore, {}, {});
+
+    const std::string turnPassword = "test-only-turn-password";
+    const std::string internalSecret = "test-only-internal-secret";
+    Json::Value cfg;
+    cfg["nextcloud_url"] = "https://cloud.example.test";
+    cfg["username"] = "seat";
+    cfg["app_password"] = "test-only-app-password";
+    cfg["turn_server"] = "turn.example.test";
+    cfg["turn_user"] = "tuser";
+    cfg["turn_password"] = turnPassword;
+    cfg["internal_secret"] = internalSecret;
+    ChannelState st;
+    st.name = "seat";
+    st.type = "calls";
+    st.enabled = false;
+    st.config = cfg;
+    std::string err;
+    Assert(manager.CreateChannel(st, &err), "#361 create the calls channel: " + err);
+
+    // 1. The config row is structural-only: no secret value rides it, and
+    //    the identifiers stay.
+    const std::string stored = configStore.GetRaw("", "channel.seat.config");
+    Assert(stored.find(turnPassword) == std::string::npos,
+           "#361 the stored config row must not embed turn_password");
+    Assert(stored.find(internalSecret) == std::string::npos,
+           "#361 the stored config row must not embed internal_secret");
+    Assert(stored.find("tuser") != std::string::npos &&
+               stored.find("turn.example.test") != std::string::npos,
+           "#361 turn_user and turn_server are identifiers and stay in the config row");
+
+    // 2. Mirror rows hold both secrets, the way app_password's does.
+    Assert(configStore.GetRaw("", "channels.calls:seat.turn_password") == turnPassword,
+           "#361 the mirror row must hold turn_password, got: '" +
+               configStore.GetRaw("", "channels.calls:seat.turn_password") + "'");
+    Assert(configStore.GetRaw("", "channels.calls:seat.internal_secret") == internalSecret,
+           "#361 the mirror row must hold internal_secret, got: '" +
+               configStore.GetRaw("", "channels.calls:seat.internal_secret") + "'");
+
+    // 3. The restart: a fresh manager loads from the same store. This is
+    //    the reload that dropped the TURN password live.
+    ChannelManager restarted(http, &configStore, {}, {});
+    restarted.LoadChannelsFromConfigStore();
+    const auto seat = restarted.GetChannel("seat");
+    Assert(seat.has_value(), "#361 the calls channel loads after the restart");
+    if (seat.has_value()) {
+        Assert(seat->config.get("turn_password", "").asString() == turnPassword,
+               "#361 turn_password is gone after the restart");
+        Assert(seat->config.get("internal_secret", "").asString() == internalSecret,
+               "#361 internal_secret is gone after the restart");
+        Assert(seat->config.get("turn_user", "").asString() == "tuser",
+               "#361 turn_user survives the restart (the live observation)");
+        Assert(seat->config.get("app_password", "").asString() == "test-only-app-password",
+               "#361 control: app_password survives the restart");
+
+        // 4. The read-modify-write a client does through the admin API: the
+        //    GET shows each relay secret as the mask, and the client sends
+        //    that back. The mask has to mean "unchanged".
+        Json::Value echo(Json::objectValue);
+        echo["turn_password"] = "***";
+        echo["internal_secret"] = "***";
+        const Json::Value merged = channel_detail::MergeChannelConfigUpdate(seat->config, echo);
+        Assert(merged.get("turn_password", "").asString() == turnPassword,
+               "#361 an echoed mask must keep the stored TURN password, got: '" +
+                   merged.get("turn_password", "").asString() + "'");
+        Assert(restarted.UpdateChannelConfig("seat", merged, &err),
+               "#361 update with the echoed mask: " + err);
+        ChannelManager again(http, &configStore, {}, {});
+        again.LoadChannelsFromConfigStore();
+        const auto reread = again.GetChannel("seat");
+        const std::string after = reread.has_value()
+            ? reread->config.get("turn_password", "").asString() : std::string("no channel");
+        Assert(reread.has_value() && after == turnPassword &&
+                   reread->config.get("internal_secret", "").asString() == internalSecret,
+               "#361 the relay secrets did not survive the echoed mask and a restart, got: '" +
+                   after + "'");
+    }
+}
+#endif
+
 // A2 channel hardening: unknown nextcloud config keys fail loudly — a
 // typo'd key riding the config row while doing nothing was the gap.
 // ValidateConfig is a static public seam: no manager or store needed.
@@ -454,6 +550,9 @@ int main() {
     TestPluginBackedTypeWithPluginAbsentWarns();
     TestProbelessManagerWarnsOnUnknownType();
     TestChannelConfigSecretStrip();
+#ifdef ANIMUS_WITH_CALLS
+    TestCallsRelaySecretsSurviveReload();
+#endif
     TestNextcloudConfigAllowlist();
     TestNextcloudVoiceDetection();
     TestNextcloudVoiceShareResolution();

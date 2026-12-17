@@ -112,8 +112,14 @@ void ChannelsTool::RegisterCallsPlugin() {
     ToolParameter text;
     text.name = "text";
     text.type = "string";
-    text.description = "What to say into the call. One phrase, at most 256 "
-                       "characters. Blocks until it has been spoken.";
+    // #382: ask for one or two sentences per call, as the Dec 9 design
+    // note said the description would. A phrase, once started, plays to
+    // its end, so the gap between phrases is the only place a listener
+    // can answer.
+    text.description = "What to say into the call. One or two short "
+                       "sentences: a listener can only answer between "
+                       "phrases. At most 256 characters. Blocks until it "
+                       "has been spoken.";
     text.required = true;
     cp.actionSchemas["say"] = {text};
 
@@ -153,9 +159,17 @@ void ChannelsTool::RegisterCallsPlugin() {
             result.output = result.success ? "Left the call" : "";
         } else if (action == "status") {
             const Json::Value status = m_channelManager->CallStatus(instance);
-            result.success = status.get("in_call", false).asBool()
-                ? true : !status.empty();
-            result.output = ResultToJsonString(status);
+            if (status.empty()) {
+                // The manager answers an empty object when it has no calls
+                // adapter by that name: none exists, none is started, or the
+                // channel is not a calls channel. Name it: a failure with no
+                // reason is a silent no-op (#336).
+                result.success = false;
+                err = "no started calls channel by that name: " + instance;
+            } else {
+                result.success = true;
+                result.output = ResultToJsonString(status);
+            }
         } else if (action == "say") {
             // #338: blocks for the publisher, the synthesis and the
             // playback. True only when every frame of the phrase went

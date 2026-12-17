@@ -222,6 +222,10 @@ static const std::vector<std::string>& ChannelCredentialKeys() {
         "instance_url", "poll_interval",
         // Nextcloud Talk
         "server_url", "username",
+        // Calls: relay secrets (#361). Credential-shaped, so the scrub
+        // strips them from the config row; with no mirror row they were
+        // typed, then gone at the next reload.
+        "turn_password", "internal_secret",
     };
     return keys;
 }
