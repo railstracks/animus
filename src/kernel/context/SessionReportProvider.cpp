@@ -7,6 +7,7 @@
 #include <sstream>
 #include <algorithm>
 #include <set>
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -233,7 +234,7 @@ std::string SessionReportProvider::BuildSessionText(const SessionAccess& session
     // Truncate to ~700 chars for embedding model
     const std::size_t charBudget = 700;
     if (text.size() > charBudget) {
-        text = "... " + text.substr(text.size() - charBudget);
+        text = "... " + Utf8Text::Suffix(text, charBudget);
     }
 
     return text;

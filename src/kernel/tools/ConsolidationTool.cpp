@@ -15,6 +15,7 @@
 #include <iostream>
 #include <set>
 #include <sstream>
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -411,7 +412,7 @@ ToolResult ConsolidationTool::HandleFetchPending(const std::string& arguments, c
         turn["turn_id"] = static_cast<Json::Int64>(t.turn_id);
         turn["role"] = t.role;
         if (t.content.size() > kMaxPerTurnChars) {
-            turn["content"] = t.content.substr(0, kMaxPerTurnChars);
+            turn["content"] = Utf8Text::Prefix(t.content, static_cast<std::size_t>(kMaxPerTurnChars));
             turn["truncated"] = true;
             turn["note"] = "content truncated to " + std::to_string(kMaxPerTurnChars) +
                            " chars; full text via sessions:history / sessions:search " +
@@ -1628,7 +1629,7 @@ ToolResult ConsolidationTool::HandleSessionReport(const std::string& arguments, 
                                 currentActivity + " " + forwardLook;
         // Truncate to embedding model's sweet spot
         if (embedText.size() > 700) {
-            embedText = embedText.substr(0, 700);
+            embedText = Utf8Text::Prefix(embedText, 700);
         }
         if (!embedText.empty()) {
             auto emb = m_embeddingService->Embed(embedText);

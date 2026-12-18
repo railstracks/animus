@@ -19,6 +19,7 @@
 #include <set>
 #include <map>
 #include <unistd.h>
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -1164,7 +1165,7 @@ bool ChannelsTool::ResolveOutboundFiles(Json::Value& args,
         if (!altText.empty()) d["alt_text"] = altText;
         if (machineAlt) d["alt_text_source"] = "machine";
         if (!altError.empty())
-            d["alt_error"] = altError.substr(0, 200);
+            d["alt_error"] = Utf8Text::Prefix(altError, 200);
         // exact byte size — slack's getUploadURLExternal requires length
         d["size"] = static_cast<Json::UInt64>(size);
         descriptors.append(d);

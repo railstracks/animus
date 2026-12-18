@@ -116,6 +116,7 @@
 #include "animus_kernel/tools/AttachmentTool.h"
 #include "animus_kernel/SopStore.h"
 #include "animus_kernel/tools/SopTool.h"
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -1881,7 +1882,7 @@ void AgentKernel::ReportChannelSendFailure(const ChannelReplyTarget& target,
 
     std::string peer = target.peer_id.empty() ? target.post_id : target.peer_id;
     std::string brief = error;
-    if (brief.size() > 200) brief = brief.substr(0, 197) + "...";
+    if (brief.size() > 200) brief = Utf8Text::Prefix(brief, 197) + "...";
     const std::string bullet = "[delivery-failed] " + target.channel_type
         + " reply to " + target.channel_name + "/" + peer
         + " was NOT delivered: " + brief
@@ -2837,7 +2838,7 @@ void AgentKernel::ComputePendingReportEmbeddings() {
                                     report.forward_look;
             // Truncate to embedding model's sweet spot
             if (embedText.size() > 700) {
-                embedText = embedText.substr(0, 700);
+                embedText = Utf8Text::Prefix(embedText, 700);
             }
             if (embedText.empty()) continue;
 

@@ -2,6 +2,7 @@
 
 #include <sstream>
 #include <iostream>
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -80,7 +81,7 @@ std::string CompactionSummaryGenerator::Generate(
               "Format as a concise, structured summary.\n";
 
     if (!systemPrompt.empty()) {
-        prompt << "\nSystem context (agent identity): " << systemPrompt.substr(0, 500) << "\n";
+        prompt << "\nSystem context (agent identity): " << Utf8Text::Prefix(systemPrompt, 500) << "\n";
     }
 
     prompt << "\n--- CONVERSATION TO SUMMARIZE ---\n\n";
@@ -106,7 +107,7 @@ std::string CompactionSummaryGenerator::Generate(
         std::string preview = turn.content;
         // Truncate very long messages
         if (preview.size() > 2000) {
-            preview = preview.substr(0, 2000) + "... [truncated]";
+            preview = Utf8Text::Prefix(preview, 2000) + "... [truncated]";
         }
         prompt << "[" << turn.role << "] " << preview << "\n\n";
     }

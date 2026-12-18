@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdio>
 #include <sstream>
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -59,7 +60,7 @@ std::optional<ContextBlock> TemporalContextProvider::Provide(
                 if (!ev.description.empty()) {
                     // Truncate long descriptions
                     std::string desc = ev.description;
-                    if (desc.size() > 80) desc = desc.substr(0, 77) + "...";
+                    if (desc.size() > 80) desc = Utf8Text::Prefix(desc, 77) + "...";
                     out << " — " << desc;
                 }
                 if (ev.recurrence != "none" && !ev.recurrence.empty()) {

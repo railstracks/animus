@@ -18,6 +18,7 @@
 #include "animus_kernel/MemoryFileStore.h"
 #include "animus_kernel/Session.h"
 #include "animus_kernel/SqliteDataStore.h"
+#include "animus_kernel/admin/DiaryManager.h"
 
 #include <chrono>
 #include <cstdint>
@@ -162,6 +163,118 @@ void AssertGlobalAndAgentFilesVisible(Fixture& fx, const Agent& agent,
            modeLabel + ": foreign agent's file stays hidden");
 }
 
+// #389: a diary title longer than 80 bytes is cut to 77 bytes and given an
+// ellipsis. The cut is at a byte count, so when byte 77 falls inside a
+// multi-byte character it must back off to that character's first byte.
+// Otherwise the title that reaches the system message is invalid UTF-8 and
+// a strict provider rejects the whole request with HTTP 400.
+//
+// Validation here is independent of the code under test.
+bool IsValidUtf8(const std::string& s) {
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = p[i];
+        if (c < 0x80) {
+            i += 1;
+            continue;
+        }
+        std::size_t len;
+        unsigned int cp;
+        if ((c & 0xE0) == 0xC0) {
+            len = 2;
+            cp = c & 0x1F;
+        } else if ((c & 0xF0) == 0xE0) {
+            len = 3;
+            cp = c & 0x0F;
+        } else if ((c & 0xF8) == 0xF0) {
+            len = 4;
+            cp = c & 0x07;
+        } else {
+            return false;
+        }
+        if (i + len > s.size()) return false;
+        for (std::size_t k = 1; k < len; ++k) {
+            if ((p[i + k] & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (p[i + k] & 0x3F);
+        }
+        if (len == 2 && cp < 0x80) return false;
+        if (len == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) return false;
+        if (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) return false;
+        i += len;
+    }
+    return true;
+}
+
+const std::string kEmDash = "\xE2\x80\x94";     // U+2014, 3 bytes: the incident's character
+const std::string kEAcute = "\xC3\xA9";         // U+00E9, 2 bytes
+const std::string kEmoji = "\xF0\x9F\x98\x80";  // U+1F600, 4 bytes
+
+// Runs the provider over one diary entry and returns the line the diary
+// section holds for it ("- <title> (YYYY-MM-DD)"), or nullopt when the
+// section or the entry is missing.
+std::optional<std::string> DiaryLineFor(const std::string& title) {
+    Fixture fx;
+    Agent agent = MakeAgent(7);
+
+    DiaryStore diary(fx.dataStore.get());
+    DiaryEntry entry;
+    entry.id = "diary-title-cut-test";
+    entry.agent_id = agent.id;
+    entry.timestamp_unix_ms = 1797508800000LL;  // 2026-12-17T12:00:00Z
+    entry.layer = "reflection";
+    entry.content = title + "\nbody line, not part of the title";
+    diary.Create(entry);
+
+    ActiveMemoryProvider provider(nullptr, &diary, nullptr, fx.files.get(),
+                                  nullptr, nullptr, nullptr, nullptr);
+    auto session = MakeSession("diary title cut");
+    auto block = provider.Provide(agent, *session);
+    if (!block) return std::nullopt;
+
+    const std::string& content = block->content;
+    const std::string heading = "## RECENT DIARY\n";
+    const std::size_t at = content.find(heading);
+    if (at == std::string::npos) return std::nullopt;
+    const std::size_t start = at + heading.size();
+    const std::size_t end = content.find('\n', start);
+    return content.substr(start, end == std::string::npos ? std::string::npos : end - start);
+}
+
+void TestDiaryTitleCutKeepsCharactersWhole() {
+    std::cerr << "  [ActiveMemoryProvider] diary title cut keeps characters whole...\n";
+    const std::string a74(74, 'a');
+    const std::string a76(76, 'a');
+    const std::string a77(77, 'a');
+    struct Case {
+        const char* label;
+        std::string title;
+        std::string expected;  // the title as the diary line must show it
+    };
+    const Case cases[] = {
+        {"3-byte character at bytes 76-78 (the incident)", a76 + kEmDash + " tail", a76 + "..."},
+        {"2-byte character at bytes 76-77", a76 + kEAcute + " tail", a76 + "..."},
+        {"4-byte character at bytes 76-79", a76 + kEmoji + " tail", a76 + "..."},
+        {"4-byte character at bytes 74-77", a74 + kEmoji + " tail", a74 + "..."},
+        {"cut on a character boundary: unchanged", a77 + kEmDash + " tail", a77 + "..."},
+        {"81 ASCII bytes: unchanged", std::string(81, 'a'), a77 + "..."},
+        {"80 bytes ending in a 3-byte character: not cut", a77 + kEmDash, a77 + kEmDash},
+        {"short title with a 2-byte character: not cut",
+         "caf" + kEAcute + " today", "caf" + kEAcute + " today"},
+    };
+    for (const auto& c : cases) {
+        const std::string label(c.label);
+        const auto line = DiaryLineFor(c.title);
+        Assert(line.has_value(), label + ": the diary section lists the entry");
+        if (!line) continue;
+        Assert(IsValidUtf8(*line), label + ": the diary line is valid UTF-8");
+        Assert(*line == "- " + c.expected + " (2026-12-17)",
+               label + ": the diary line is the expected text (got " +
+                   std::to_string(line->size()) + " bytes, expected " +
+                   std::to_string(c.expected.size() + 15) + ")");
+    }
+}
+
 // Session utterance quotes both files' distinctive sentences so the cached
 // vector path's tier selection is deterministic (each chunk's similarity to
 // the session embedding is high, not threshold-dependent).
@@ -203,6 +316,7 @@ int TestCachedVectorPathIncludesGlobalFiles() {
 
 int main() {
     TestKeywordFallbackIncludesGlobalFiles();
+    TestDiaryTitleCutKeepsCharactersWhole();
     TestCachedVectorPathIncludesGlobalFiles();
     if (g_failures == 0) {
         std::cerr << "ActiveMemoryProviderTests: all assertions passed\n";

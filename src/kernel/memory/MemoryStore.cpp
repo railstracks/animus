@@ -9,6 +9,7 @@
 #include <json/json.h>
 #include <mutex>
 #include <utility>
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel::memory {
 
@@ -1097,7 +1098,7 @@ bool MemoryStore::MoveObservation(int64_t obs_id, int64_t to_layer_id,
     m.target_id = obs_id;
     m.from_layer_id = from_layer;
     m.to_layer_id = to_layer_id;
-    m.previous_state = obs->text.substr(0, 200);
+    m.previous_state = Utf8Text::Prefix(obs->text, 200);
     // #221: full-row snapshot — previous_state truncates at 200 chars;
     // the snapshot carries the whole row across the layer move.
     m.row_snapshot = ObservationToJson(*obs);

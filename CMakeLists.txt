@@ -1339,6 +1339,32 @@ if(ANIMUS_BUILD_TESTS)
     )
     add_test(NAME ActiveMemoryProviderTests COMMAND animus_active_memory_tests)
 
+    add_executable(animus_temporal_context_tests
+      tests/TemporalContextProviderTests.cpp
+    )
+    target_link_libraries(animus_temporal_context_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_temporal_context_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_temporal_context_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME TemporalContextProviderTests COMMAND animus_temporal_context_tests)
+
+    add_executable(animus_utf8_text_tests
+      tests/Utf8TextTests.cpp
+    )
+    target_link_libraries(animus_utf8_text_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_utf8_text_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_utf8_text_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME Utf8TextTests COMMAND animus_utf8_text_tests)
+
     add_executable(animus_memory_search_tests
       tests/MemorySearchTests.cpp
     )

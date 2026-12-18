@@ -4,6 +4,7 @@
 #include <json/writer.h>
 
 #include <iostream>
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -48,7 +49,7 @@ std::string SerializeSchedules(const std::vector<ScheduleDescriptor>& schedules)
         item["timezone"] = s.timezone;
         // Truncate message for list display
         const auto preview = s.message.size() > 80
-            ? s.message.substr(0, 80) + "..."
+            ? Utf8Text::Prefix(s.message, 80) + "..."
             : s.message;
         item["message_preview"] = preview;
         item["enabled"] = s.enabled;

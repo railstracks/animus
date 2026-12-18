@@ -5,6 +5,7 @@
 #include <sstream>
 
 #include <json/json.h>
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -153,7 +154,7 @@ ToolDefinition RssTool::GetDefinition() const {
 
 std::string RssTool::Truncate(const std::string& text, std::size_t maxLen) {
     if (text.size() <= maxLen) return text;
-    return text.substr(0, maxLen) + "...";
+    return Utf8Text::Prefix(text, maxLen) + "...";
 }
 
 std::string RssTool::StripHtml(const std::string& html) {

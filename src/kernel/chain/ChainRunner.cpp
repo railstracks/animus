@@ -12,6 +12,7 @@
 #include "animus_kernel/ContextProviderRegistry.h"
 #include "animus_kernel/llm/LLMProviderBase.h"
 #include "animus_kernel/ToolCallSanitizer.h"
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -971,16 +972,17 @@ bool ChainRunner::ProcessResponse(
         // Configurable per-agent via budget.maxToolResultChars (default: 75000 chars, ~25k tokens).
         // Truncated results include a notice so the LLM knows data was omitted.
         if (toolResult.output.size() > maxToolResultChars) {
-            const std::size_t omitted = toolResult.output.size() - maxToolResultChars;
-            toolResult.output = toolResult.output.substr(0, maxToolResultChars)
+            const std::size_t kept = Utf8Text::PrefixLength(toolResult.output, maxToolResultChars);
+            const std::size_t omitted = toolResult.output.size() - kept;
+            toolResult.output = toolResult.output.substr(0, kept)
                 + "\n\n[... tool output truncated: "
                 + std::to_string(omitted)
                 + " chars omitted (limit: "
                 + std::to_string(maxToolResultChars)
                 + " chars). Use a narrower query or save to file. ...]";
             ALOG_WARNING("chain", "Tool " << call.name
-                      << " output truncated: " << (maxToolResultChars + omitted)
-                      << " chars -> " << maxToolResultChars);
+                      << " output truncated: " << (kept + omitted)
+                      << " chars -> " << kept);
         }
 
         // Store tool result turn

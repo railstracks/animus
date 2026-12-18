@@ -20,6 +20,7 @@
 #include <utility>
 #include <set>
 #include <cctype>
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel::memory {
 namespace {
@@ -692,7 +693,7 @@ std::vector<MemorySearchResult> MemorySearch::Search(
                     r.domain = "memory_file";
                     r.id = stmt->ColumnInt64(0);
                     r.source_path = stmt->ColumnText(1);
-                    r.text = stmt->ColumnText(2).substr(0, 280);
+                    r.text = Utf8Text::Prefix(stmt->ColumnText(2), 280);
                     r.relevance = ScoreFromTsRank(stmt->ColumnDouble(3));
                     results.push_back(std::move(r));
                 }
@@ -716,7 +717,7 @@ std::vector<MemorySearchResult> MemorySearch::Search(
                     r.domain = "memory_file";
                     r.id = stmt->ColumnInt64(0);
                     r.source_path = stmt->ColumnText(1);
-                    r.text = stmt->ColumnText(2).substr(0, 280);
+                    r.text = Utf8Text::Prefix(stmt->ColumnText(2), 280);
                     r.relevance = ScoreFromBm25(stmt->ColumnDouble(3));
                     results.push_back(std::move(r));
                 }
@@ -796,7 +797,7 @@ std::vector<MemorySearchResult> MemorySearch::Search(
                 if (lowerContent.find(lowerQuery) != std::string::npos) {
                     matchCount++;
                     if (bestText.empty() || turn.content.size() < bestText.size()) {
-                        bestText = turn.content.substr(0, 280);
+                        bestText = Utf8Text::Prefix(turn.content, 280);
                     }
                 }
             }
