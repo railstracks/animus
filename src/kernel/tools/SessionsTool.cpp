@@ -6,6 +6,7 @@
 #include <json/json.h>
 #include <json/writer.h>
 #include <sstream>
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -63,7 +64,7 @@ std::vector<int64_t> GetInt64Array(const Json::Value& args, const std::string& k
 
 std::string Truncate(const std::string& s, size_t maxLen) {
     if (s.size() <= maxLen) return s;
-    return s.substr(0, maxLen) + "...";
+    return Utf8Text::Prefix(s, maxLen) + "...";
 }
 
 } // anonymous namespace
@@ -879,7 +880,7 @@ ToolResult SessionsTool::HandleCompactions(const std::string& agentId,
         entry["model"] = c.model;
         entry["created_at_unix_ms"] = static_cast<Json::UInt64>(c.created_at_unix_ms);
         // Summary is abbreviated for listing
-        entry["summary_preview"] = c.summary.substr(0, 200) + (c.summary.size() > 200 ? "..." : "");
+        entry["summary_preview"] = Utf8Text::Prefix(c.summary, 200) + (c.summary.size() > 200 ? "..." : "");
         arr.append(entry);
     }
 

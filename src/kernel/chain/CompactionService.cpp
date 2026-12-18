@@ -10,6 +10,7 @@
 
 #include <chrono>
 #include <sstream>
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -207,7 +208,7 @@ CompactionResult CompactionService::DoCompact(
         std::size_t showCount = std::min(turnsToCompact.size(), static_cast<std::size_t>(6));
         for (std::size_t i = 0; i < showCount; ++i) {
             const auto& t = turnsToCompact[i];
-            std::string preview = t.content.substr(0, 200);
+            std::string preview = Utf8Text::Prefix(t.content, 200);
             if (t.content.size() > 200) preview += "...";
             ss << "[" << t.role << "] " << preview << "\n";
         }
@@ -215,7 +216,7 @@ CompactionResult CompactionService::DoCompact(
             ss << "... (" << (turnsToCompact.size() - 6) << " turns omitted) ...\n";
             // Show last turn for recency
             const auto& last = turnsToCompact.back();
-            std::string preview = last.content.substr(0, 200);
+            std::string preview = Utf8Text::Prefix(last.content, 200);
             if (last.content.size() > 200) preview += "...";
             ss << "[" << last.role << "] " << preview << "\n";
         }

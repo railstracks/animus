@@ -10,6 +10,7 @@
 #include <set>
 #include <map>
 #include <atomic>
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -863,7 +864,7 @@ std::string ProjectTool::FormatProgress(const std::vector<ProjectTask>& tasks) c
 
         oss << statusSymbol(t.status) << " " << t.title;
         oss << " (" << t.status;
-        if (!t.result.empty()) oss << ": " << t.result.substr(0, 60);
+        if (!t.result.empty()) oss << ": " << Utf8Text::Prefix(t.result, 60);
         oss << ")";
 
         if (!t.depends_on.empty()) {

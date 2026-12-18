@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -337,7 +338,7 @@ ToolResult ShellExecTool::Execute(const ToolCall& call) {
     // 1 MB cap during read)
     if (output["stdout"].asString().size() > 50000) {
         std::string truncated = output["stdout"].asString();
-        truncated.resize(50000);
+        Utf8Text::Truncate(truncated, 50000);
         truncated += "\n... (truncated)";
         output["stdout"] = truncated;
     }

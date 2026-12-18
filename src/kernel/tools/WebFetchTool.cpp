@@ -6,6 +6,7 @@
 #include <string>
 
 #include <json/json.h>
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -397,7 +398,7 @@ ToolResult WebFetchTool::Execute(const ToolCall& call) {
 
     // Truncate
     if (static_cast<int>(content.size()) > maxLength) {
-        content.resize(maxLength);
+        Utf8Text::Truncate(content, static_cast<std::size_t>(maxLength));
         content += "\n\n... (truncated at " + std::to_string(maxLength) + " characters)";
     }
 

@@ -16,6 +16,7 @@
 #include "animus_kernel/MemoryStore.h"
 #include "animus_kernel/MemoryFileStore.h"
 #include "animus_kernel/EmbeddingService.h"
+#include "animus_kernel/Utf8Text.h"
 
 namespace {
 
@@ -402,7 +403,7 @@ void ActiveMemoryProvider::AppendDiaryTitles(std::string& out,
         }
         // Truncate long titles
         if (title.size() > 80) {
-            title = title.substr(0, 77) + "...";
+            title = Utf8Text::Prefix(title, 77) + "...";
         }
 
         // Date stamp
@@ -681,7 +682,7 @@ void ActiveMemoryProvider::AppendMemoryFiles(std::string& out,
         const std::size_t sessionTextCharBudget = 700;
         if (sessionText.size() > sessionTextCharBudget) {
             // Keep the most recent context (end of string)
-            sessionText = "... " + sessionText.substr(sessionText.size() - sessionTextCharBudget);
+            sessionText = "... " + Utf8Text::Suffix(sessionText, sessionTextCharBudget);
         }
 
         if (!sessionText.empty()) {
@@ -858,7 +859,7 @@ void ActiveMemoryProvider::AppendMemoryFiles(std::string& out,
             if (maxChars < truncated.content.size()) {
                 std::size_t lastNl = truncated.content.rfind('\n', maxChars);
                 if (lastNl != std::string::npos) maxChars = lastNl;
-                truncated.content = truncated.content.substr(0, maxChars) + "\n[...]";
+                truncated.content = Utf8Text::Prefix(truncated.content, maxChars) + "\n[...]";
                 truncated.tokenEstimate = EstimateTokens(truncated.content);
             }
             if (spent + truncated.tokenEstimate <= totalBudget) {
