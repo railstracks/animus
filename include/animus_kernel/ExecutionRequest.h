@@ -50,6 +50,13 @@ struct ExecutionRequest {
     // ChainRunner::ResumeOnSession / ResumeStreamingOnSession; leave false.
     bool skipUserTurn = false;
 
+    // --- Completion cap (#295 active mode) ---
+    // Cap on one model call's completion tokens, reasoning included where the
+    // provider counts it against the cap. -1 = the provider's default, which
+    // is what every caller gets unless it sets this; the active loop sets it
+    // from the agent's active.max_completion_tokens.
+    int maxCompletionTokens = -1;
+
     // --- Cancellation ---
     // When set to true, the chain loop should abort at the next step boundary.
     // Checked between chain steps and between tool calls.

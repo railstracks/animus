@@ -119,6 +119,24 @@ public:
         ChainToolCallCallback toolCallCallback = nullptr,
         ChainAssistantMessageCallback assistantMessageCallback = nullptr);
 
+    // --- Request resolution (#295 active mode) ---
+    // The request the legacy overloads below build — agent defaults, reasoning
+    // and chain budgets resolved exactly as a channel dispatch resolves them —
+    // without running anything. The resubmit entry points resolve nothing
+    // themselves, so the active loop builds its request here: one resolver,
+    // no second copy to drift.
+    ExecutionRequest BuildResolvedRequest(
+        const SessionAccess& session,
+        const std::string& systemPrompt,
+        const std::string& providerId,
+        const std::string& configId,
+        const std::string& model,
+        std::size_t contextWindowTokens,
+        const std::string& reasoningEffortOverride = "",
+        bool reasoningEnabledOverride = false,
+        bool hasReasoningEnabledOverride = false,
+        const std::string& author = "") const;
+
     // --- Resubmit (#295 active mode) ---
     // Run the chain again on the stored history with no new user turn. The
     // history reaches the model as stored, so a request ends with the last

@@ -436,7 +436,9 @@ std::string AgentArchiveWriter::Write(const std::string& agentId,
             "consolidation_tool_budget, enabled_tools, tool_configs, "
             "diary_secret, pad_context, created_at_unix_ms, updated_at_unix_ms, "
             "intake_provider, intake_model, review_provider, review_model, "
-            "session_report_provider, session_report_model "
+            "session_report_provider, session_report_model, "
+            "active_enabled, active_model, active_cooldown_ms, active_mission_text, "
+            "active_max_steps, active_daily_step_budget, active_max_completion_tokens "
             "FROM agents WHERE agent_id = ?");
         if (!stmt) return "failed to query agent";
         stmt->BindText(1, agentId);
@@ -452,7 +454,9 @@ std::string AgentArchiveWriter::Write(const std::string& agentId,
             "consolidation_tool_budget", "enabled_tools", "tool_configs",
             "diary_secret", "pad_context", "created_at_unix_ms", "updated_at_unix_ms",
             "intake_provider", "intake_model", "review_provider", "review_model",
-            "session_report_provider", "session_report_model"
+            "session_report_provider", "session_report_model",
+            "active_enabled", "active_model", "active_cooldown_ms", "active_mission_text",
+            "active_max_steps", "active_daily_step_budget", "active_max_completion_tokens"
         };
         Json::Value agentObj = RowToJson(stmt.get(), agentCols);
         Json::StreamWriterBuilder wb;
@@ -849,6 +853,12 @@ std::string AgentArchiveReader::Read(const std::string& archivePath,
         if (Json::parseFromStream(rb, as, &agentJson, &errs)) {
             ALOG_INFO("archive", "agent.json parsed, member names: " << agentJson.getMemberNames().size());
             agentJson["agent_id"] = agentId;
+            // #295: importing an archive never switches an active loop on.
+            // Enabling is the deliberate, warned toggle, so the switch is
+            // dropped here: a fresh insert then takes the column default (off)
+            // and an existing record's own switch is left untouched. The other
+            // six active fields travel with the record.
+            agentJson.removeMember("active_enabled");
 
             auto check = m_store->Prepare("SELECT agent_id FROM agents WHERE agent_id = ?");
             bool exists = false;

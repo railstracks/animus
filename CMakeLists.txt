@@ -386,6 +386,7 @@ add_library(animus_kernel
   src/kernel/interfaces/IrcInterface.cpp
   src/kernel/AgentKernel.cpp
   src/kernel/AgentArchive.cpp
+  src/kernel/ActiveLoop.cpp
   src/kernel/data/SqliteDataStore.cpp
   src/kernel/data/PgDataStore.cpp  # always compiled (unconditional include)
   src/kernel/data/SchemaHelpers.cpp
@@ -1672,6 +1673,19 @@ if(ANIMUS_BUILD_TESTS)
       RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
     )
     add_test(NAME ActiveModeTests COMMAND animus_active_mode_tests)
+
+    add_executable(animus_active_loop_tests
+      tests/ActiveLoopTests.cpp
+    )
+    target_link_libraries(animus_active_loop_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_active_loop_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_active_loop_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME ActiveLoopTests COMMAND animus_active_loop_tests)
 
     add_executable(animus_email_attachment_tests
       tests/EmailToolAttachmentTests.cpp

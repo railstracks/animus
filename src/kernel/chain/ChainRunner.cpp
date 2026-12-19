@@ -300,7 +300,8 @@ ChainResult ChainRunner::ExecuteOnSession(
         // Assemble prompt
         auto assembly = m_assembler.BuildFromAccess(
             session, "", resolvedSystemPrompt,
-            req.model, req.contextWindow);
+            req.model, req.contextWindow,
+            PromptAssembler::kDefaultCompactionThreshold, req.maxCompletionTokens);
         // Non-streaming execution must request a non-stream response body.
         assembly.request.stream = false;
 
@@ -445,6 +446,31 @@ ChainResult ChainRunner::ExecuteOnSession(
 }
 
 // ============================================================================
+// Request resolution (#295 active mode) — the legacy overloads' request,
+// built without running anything
+// ============================================================================
+
+ExecutionRequest ChainRunner::BuildResolvedRequest(
+    const SessionAccess& session,
+    const std::string& systemPrompt,
+    const std::string& providerId,
+    const std::string& configId,
+    const std::string& model,
+    std::size_t contextWindowTokens,
+    const std::string& reasoningEffortOverride,
+    bool reasoningEnabledOverride,
+    bool hasReasoningEnabledOverride,
+    const std::string& author) const {
+
+    ExecutionRequest req;
+    ResolveAgentOverrides(session, systemPrompt, providerId, configId, model,
+                          contextWindowTokens, hasReasoningEnabledOverride,
+                          reasoningEnabledOverride, reasoningEffortOverride, req);
+    req.author = author;  // #133: attribution onto the stored user turn
+    return req;
+}
+
+// ============================================================================
 // Resubmit (#295 active mode) — the stored history, no new user turn
 // ============================================================================
 
@@ -481,11 +507,10 @@ ChainResult ChainRunner::ExecuteOnSession(
     bool hasReasoningEnabledOverride,
     const std::string& author) {
 
-    ExecutionRequest req;
-    ResolveAgentOverrides(session, systemPrompt, providerId, configId, model,
-                          contextWindowTokens, hasReasoningEnabledOverride,
-                          reasoningEnabledOverride, reasoningEffortOverride, req);
-    req.author = author;  // #133: attribution onto the stored user turn
+    ExecutionRequest req = BuildResolvedRequest(
+        session, systemPrompt, providerId, configId, model, contextWindowTokens,
+        reasoningEffortOverride, reasoningEnabledOverride,
+        hasReasoningEnabledOverride, author);
     return ExecuteOnSession(session, userMessage, req,
                             thinkingCallback, toolCallCallback, assistantMessageCallback);
 }
@@ -563,7 +588,8 @@ ChainResult ChainRunner::ExecuteStreamingOnSession(
         // Assemble prompt
         auto assembly = m_assembler.BuildFromAccess(
             session, "", resolvedSystemPrompt,
-            req.model, req.contextWindow);
+            req.model, req.contextWindow,
+            PromptAssembler::kDefaultCompactionThreshold, req.maxCompletionTokens);
         assembly.request.stream = true;
 
         // Inject per-step runtime context for temporal awareness

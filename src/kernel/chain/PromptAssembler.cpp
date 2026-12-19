@@ -36,13 +36,29 @@ std::size_t TokenEstimator::EstimateMessages(const std::vector<llm::LLMMessage>&
     return total;
 }
 
+bool PromptAssembler::IsReplayableTurn(const SessionTurn& turn) {
+    if (turn.is_summary) return false;
+    if (turn.is_compacted) return false;
+    // Thinking-only: no content and no tool calls.
+    return !(turn.content.empty() && turn.tool_calls.empty());
+}
+
+std::size_t PromptAssembler::CountReplayableTurns(const std::vector<SessionTurn>& turns) {
+    std::size_t count = 0;
+    for (const auto& turn : turns) {
+        if (IsReplayableTurn(turn)) ++count;
+    }
+    return count;
+}
+
 PromptAssemblyResult PromptAssembler::BuildFromAccess(
     const SessionAccess& session,
     const std::string& userMessage,
     const std::string& systemPrompt,
     const std::string& modelId,
     std::size_t contextWindowTokens,
-    float compactionThreshold) const {
+    float compactionThreshold,
+    int maxTokens) const {
 
     return Build(
         session.Turns(),
@@ -51,7 +67,8 @@ PromptAssemblyResult PromptAssembler::BuildFromAccess(
         systemPrompt,
         modelId,
         contextWindowTokens,
-        compactionThreshold);
+        compactionThreshold,
+        maxTokens);
 }
 
 PromptAssemblyResult PromptAssembler::Build(
@@ -61,13 +78,15 @@ PromptAssemblyResult PromptAssembler::Build(
     const std::string& systemPrompt,
     const std::string& modelId,
     std::size_t contextWindowTokens,
-    float compactionThreshold) const {
+    float compactionThreshold,
+    int maxTokens) const {
 
     PromptAssemblyResult result;
     result.request.model = modelId;
     result.request.temperature = 0.7f;
     result.request.stream = true;
-    result.request.max_tokens = -1;
+    // <= 0 means no cap was asked for: the provider's own default stands.
+    result.request.max_tokens = maxTokens > 0 ? maxTokens : -1;
 
     // 1. System prompt
     if (!systemPrompt.empty()) {
@@ -135,12 +154,9 @@ PromptAssemblyResult PromptAssembler::Build(
     constexpr std::uint64_t kAttributionGapMs = 600'000;  // 10 min
 
     for (const auto& turn : localTurns) {
-        if (turn.is_summary) continue;
-        if (turn.is_compacted) continue;
-
-        // Skip thinking-only turns (turns with no content and no tool_calls).
-        // thinking_content is a display-only property — never sent to the LLM.
-        if (turn.content.empty() && turn.tool_calls.empty()) continue;
+        // Summary markers, compacted-away turns and thinking-only turns are
+        // never sent to the LLM (thinking_content is display-only).
+        if (!IsReplayableTurn(turn)) continue;
 
         // #179: attribution metadata block (speaker on change, timestamp on
         // gap). Author line only on attributed turns — no empty Author line
@@ -192,9 +208,7 @@ PromptAssemblyResult PromptAssembler::Build(
 
     // Compute session turn tokens (already assembled above)
     for (const auto& turn : localTurns) {
-        if (turn.is_summary) continue;
-        if (turn.is_compacted) continue;
-        if (turn.content.empty() && turn.tool_calls.empty()) continue;
+        if (!IsReplayableTurn(turn)) continue;
         if (turn.token_count > 0) {
             result.session_turns_tokens += turn.token_count + 4;
         } else {

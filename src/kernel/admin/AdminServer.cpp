@@ -663,6 +663,17 @@ Json::Value BuildAgentEntityJson(const Agent& a) {
     out["reasoning"] = reasoning;
 
     out["pad_context"] = a.pad_context;
+
+    // #295 active mode — one nested object; the agent UI edits it here
+    Json::Value active(Json::objectValue);
+    active["enabled"] = a.active.enabled;
+    active["model"] = a.active.model;
+    active["cooldown_ms"] = static_cast<Json::UInt>(a.active.cooldownMs);
+    active["mission_text"] = a.active.missionText;
+    active["max_steps"] = static_cast<Json::UInt>(a.active.maxSteps);
+    active["daily_step_budget"] = static_cast<Json::UInt>(a.active.dailyStepBudget);
+    active["max_completion_tokens"] = static_cast<Json::UInt>(a.active.maxCompletionTokens);
+    out["active"] = active;
     out["context_window"] = static_cast<Json::UInt>(a.context_window);
 
     Json::Value budget(Json::objectValue);
