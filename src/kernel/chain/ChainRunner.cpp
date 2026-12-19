@@ -249,14 +249,17 @@ ChainResult ChainRunner::ExecuteOnSession(
     ChainResult result;
     const auto start = std::chrono::steady_clock::now();
 
-    // Store user turn
-    SessionTurn userTurn;
-    userTurn.role = "user";
-    userTurn.content = userMessage;
-    userTurn.unix_ms = NowUnixMs();
-    userTurn.author = req.author;  // #133
-    session.AddTurn(std::move(userTurn));
-    m_sessions.FlushSession(session.Id());
+    // Store user turn — skipped on a resubmit (#295), where the stored
+    // history goes back as it stands.
+    if (!req.skipUserTurn) {
+        SessionTurn userTurn;
+        userTurn.role = "user";
+        userTurn.content = userMessage;
+        userTurn.unix_ms = NowUnixMs();
+        userTurn.author = req.author;  // #133
+        session.AddTurn(std::move(userTurn));
+        m_sessions.FlushSession(session.Id());
+    }
 
     // Assemble context from the provider registry.
     std::string resolvedSystemPrompt = req.systemPrompt;
@@ -442,6 +445,23 @@ ChainResult ChainRunner::ExecuteOnSession(
 }
 
 // ============================================================================
+// Resubmit (#295 active mode) — the stored history, no new user turn
+// ============================================================================
+
+ChainResult ChainRunner::ResumeOnSession(
+    SessionAccess& session,
+    const ExecutionRequest& req,
+    ChainThinkingCallback thinkingCallback,
+    ChainToolCallCallback toolCallCallback,
+    ChainAssistantMessageCallback assistantMessageCallback) {
+    ExecutionRequest resumeReq = req;
+    resumeReq.skipUserTurn = true;
+    return ExecuteOnSession(session, "", resumeReq,
+                            thinkingCallback, toolCallCallback,
+                            assistantMessageCallback);
+}
+
+// ============================================================================
 // Non-streaming on session — legacy overload (delegates to pre-resolved)
 // ============================================================================
 
@@ -488,14 +508,17 @@ ChainResult ChainRunner::ExecuteStreamingOnSession(
     ChainResult result;
     const auto start = std::chrono::steady_clock::now();
 
-    // Store user turn
-    SessionTurn userTurn;
-    userTurn.role = "user";
-    userTurn.content = userMessage;
-    userTurn.unix_ms = NowUnixMs();
-    userTurn.author = req.author;  // #133
-    session.AddTurn(std::move(userTurn));
-    m_sessions.FlushSession(session.Id());
+    // Store user turn — skipped on a resubmit (#295), where the stored
+    // history goes back as it stands.
+    if (!req.skipUserTurn) {
+        SessionTurn userTurn;
+        userTurn.role = "user";
+        userTurn.content = userMessage;
+        userTurn.unix_ms = NowUnixMs();
+        userTurn.author = req.author;  // #133
+        session.AddTurn(std::move(userTurn));
+        m_sessions.FlushSession(session.Id());
+    }
 
     // Assemble context from the provider registry.
     std::string resolvedSystemPrompt = req.systemPrompt;
@@ -741,6 +764,27 @@ ChainResult ChainRunner::ExecuteStreamingOnSession(
     result.elapsed_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start).count();
     return result;
+}
+
+// ============================================================================
+// Streaming resubmit (#295 active mode) — the stored history, no new user turn
+// ============================================================================
+
+ChainResult ChainRunner::ResumeStreamingOnSession(
+    SessionAccess& session,
+    const ExecutionRequest& req,
+    llm::LLMTokenCallback tokenCallback,
+    ChainTextCallback textCallback,
+    ChainToolEventCallback toolEventCallback,
+    ChainThinkingCallback thinkingCallback,
+    ChainToolCallCallback toolCallCallback,
+    ChainAssistantMessageCallback assistantMessageCallback) {
+    ExecutionRequest resumeReq = req;
+    resumeReq.skipUserTurn = true;
+    return ExecuteStreamingOnSession(session, "", resumeReq, std::move(tokenCallback),
+                                     textCallback, toolEventCallback,
+                                     thinkingCallback, toolCallCallback,
+                                     assistantMessageCallback);
 }
 
 // ============================================================================
