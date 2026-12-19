@@ -119,6 +119,29 @@ public:
         ChainToolCallCallback toolCallCallback = nullptr,
         ChainAssistantMessageCallback assistantMessageCallback = nullptr);
 
+    // --- Resubmit (#295 active mode) ---
+    // Run the chain again on the stored history with no new user turn. The
+    // history reaches the model as stored, so a request ends with the last
+    // stored turn followed by the per-step system message every chain call
+    // carries. A reply that is empty, or thinking only, adds nothing the next
+    // request can carry: check the session turns, not ChainResult::success.
+    ChainResult ResumeOnSession(
+        SessionAccess& session,
+        const ExecutionRequest& req,
+        ChainThinkingCallback thinkingCallback = nullptr,
+        ChainToolCallCallback toolCallCallback = nullptr,
+        ChainAssistantMessageCallback assistantMessageCallback = nullptr);
+
+    ChainResult ResumeStreamingOnSession(
+        SessionAccess& session,
+        const ExecutionRequest& req,
+        llm::LLMTokenCallback tokenCallback,
+        ChainTextCallback textCallback = nullptr,
+        ChainToolEventCallback toolEventCallback = nullptr,
+        ChainThinkingCallback thinkingCallback = nullptr,
+        ChainToolCallCallback toolCallCallback = nullptr,
+        ChainAssistantMessageCallback assistantMessageCallback = nullptr);
+
     // --- Legacy overloads (resolve agent overrides internally) ---
     // Callers that haven't pre-resolved provider/model can use these.
     // Internally delegates to ResolveAgentOverrides() then calls the

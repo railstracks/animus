@@ -44,6 +44,12 @@ struct ExecutionRequest {
     std::uint32_t maxToolCallsPerChain = 100;
     std::uint32_t timeoutSeconds = 1800;  // Agent timeout for display + enforcement
 
+    // --- Resubmit (#295 active mode) ---
+    // True only on a resubmit: the chain entries then store no user turn and
+    // send the session history back as it stands. Set by
+    // ChainRunner::ResumeOnSession / ResumeStreamingOnSession; leave false.
+    bool skipUserTurn = false;
+
     // --- Cancellation ---
     // When set to true, the chain loop should abort at the next step boundary.
     // Checked between chain steps and between tool calls.
