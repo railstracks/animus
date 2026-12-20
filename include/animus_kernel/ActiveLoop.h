@@ -186,6 +186,14 @@ public:
     // still reports; nothing starts after it.
     void RequestStop();
 
+    // Apply the agent's governor fields as they stand now. The bounds apply
+    // at the next decision. A wait that was already scheduled was measured
+    // with the old cooldown, so a pending cooldown or backoff wait is
+    // measured again from the last chain's end; a wait for the next day's
+    // budget ends when the budget has changed, and the next decision asks
+    // the budget again. A step in flight takes the new fields when it closes.
+    void Reconfigure(const Config& config);
+
     // design :111 — no chain has started in ~2x the natural period, and
     // the loop is neither running a chain nor waiting for a reason it
     // chose (cooldown, backoff, the day's budget). A stopped loop is never
@@ -202,7 +210,7 @@ private:
     ActiveClock& m_clock;
     ActiveStepBudget& m_budget;
     const std::string m_agentId;
-    const Config m_config;
+    Config m_config;  // rewritten by Reconfigure, under m_mutex
 
     mutable std::mutex m_mutex;
     std::uint32_t m_stepsTaken{0};

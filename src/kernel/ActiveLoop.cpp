@@ -164,6 +164,33 @@ void ActiveLoop::RequestStop() {
     m_stopRequested = true;
 }
 
+void ActiveLoop::Reconfigure(const Config& config) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const Config previous = m_config;
+    m_config = config;
+    // A step in flight takes the new fields when it closes.
+    if (m_running) return;
+
+    if (m_waitReason == WaitReason::kDailyBudget) {
+        // A raised budget may admit a step now; a lowered one is refused
+        // again. Either way the next decision asks the budget again.
+        if (config.dailyStepBudget != previous.dailyStepBudget) {
+            m_nextNotBefore = std::chrono::steady_clock::time_point{};
+        }
+        return;
+    }
+    if (config.cooldownMs == previous.cooldownMs) return;
+    if (m_waitReason != WaitReason::kCooldown && m_waitReason != WaitReason::kBackoff) {
+        return;
+    }
+    auto wait = ToSteady(std::chrono::milliseconds(config.cooldownMs));
+    if (m_waitReason == WaitReason::kBackoff) {
+        // The backoff is the failure's, not the cooldown's: it stays.
+        wait = std::max(wait, BackoffFor(m_failures));
+    }
+    m_nextNotBefore = m_lastChainEnd + wait;
+}
+
 bool ActiveLoop::IsOverdue() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_stopReason != StopReason::kNone) {

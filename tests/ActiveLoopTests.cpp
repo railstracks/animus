@@ -23,6 +23,10 @@
 //  11. Typical chain time follows the chains that reached the model.
 //  12. The ledger: per agent, per UTC day, 0 unlimited, rollover, reset.
 //  13. The calendar helpers, midnight and the epoch included.
+//  14. Reconfigure: a pending wait is measured again with the new cooldown
+//      from the last chain's end; a backoff is never shortened; a raised
+//      budget is asked again at once; a step in flight takes the new
+//      fields when it closes.
 
 #include "animus_kernel/ActiveLoop.h"
 
@@ -617,6 +621,143 @@ void TestSystemClockReadsTheRealClocks() {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// 14. Reconfigure
+// ---------------------------------------------------------------------------
+
+void TestReconfigureMeasuresAPendingWaitAgain() {
+    std::cout << "[ActiveLoopTests] reconfigure measures a pending wait again\n";
+    FakeClock clock;
+    clock.SetWall(WallAt(24 * 100 + 12));
+    ActiveDailyLedger ledger;
+    ActiveLoop loop(clock, ledger, "agent-reconfigure", ActiveLoop::Config{60000U, 0U, 0U});
+    const auto start = clock.SteadyNow();
+
+    Assert(loop.OpenStep().run, "run 1 opens");
+    clock.Advance(30s);
+    Assert(loop.RecordRun(ActiveLoop::Outcome::kProgress), "run 1 is reported");
+    const auto end = start + 30s;
+
+    // 5 s into a 60 s cooldown it drops to 20 s. The wait was scheduled
+    // with 60 s; it is measured again from the chain's end, so it is over.
+    clock.Advance(5s);
+    loop.Reconfigure(ActiveLoop::Config{20000U, 0U, 0U});
+    const auto shorter = loop.OpenStep();
+    Assert(!shorter.run, "no run 5 s after the chain ended, 20 s cooldown");
+    Assert(shorter.wait == ActiveLoop::WaitReason::kCooldown, "the wait is the cooldown");
+    Assert(shorter.notBefore == end + 20s,
+           "a shortened cooldown is measured again from the chain's end: notBefore is " +
+               Milliseconds(shorter.notBefore - end) + " after it");
+    Assert(loop.Status().stepsTaken == 1, "a reconfigure charges nothing");
+    clock.Advance(15s);
+    Assert(loop.OpenStep().run, "run 2 opens 20 s after the chain ended");
+
+    // And the other way: 20 s becomes 60 s, half a second in.
+    clock.Advance(500ms);
+    Assert(loop.RecordRun(ActiveLoop::Outcome::kProgress), "run 2 is reported");
+    const auto end2 = clock.SteadyNow();
+    loop.Reconfigure(ActiveLoop::Config{60000U, 0U, 0U});
+    const auto longer = loop.OpenStep();
+    Assert(!longer.run, "no run right after the chain ended, 60 s cooldown");
+    Assert(longer.notBefore == end2 + 60s,
+           "a lengthened cooldown holds the next run: notBefore is " +
+               Milliseconds(longer.notBefore - end2) + " after the chain's end");
+}
+
+void TestReconfigureNeverShortensABackoff() {
+    std::cout << "[ActiveLoopTests] reconfigure never shortens a backoff\n";
+    FakeClock clock;
+    clock.SetWall(WallAt(24 * 100 + 12));
+    ActiveDailyLedger ledger;
+    ActiveLoop loop(clock, ledger, "agent-backoff", ActiveLoop::Config{1000U, 0U, 0U});
+
+    // Two failures in a row: the backoff is 2 s, longer than the 1 s cooldown.
+    Assert(loop.OpenStep().run, "run 1 opens");
+    Assert(loop.RecordRun(ActiveLoop::Outcome::kError), "run 1 fails");
+    clock.Advance(1s);
+    Assert(loop.OpenStep().run, "run 2 opens after the first backoff");
+    Assert(loop.RecordRun(ActiveLoop::Outcome::kError), "run 2 fails");
+    const auto end = clock.SteadyNow();
+
+    // The cooldown drops to 100 ms: the wait is the backoff's, and stays.
+    clock.Advance(100ms);
+    loop.Reconfigure(ActiveLoop::Config{100U, 0U, 0U});
+    auto waiting = loop.OpenStep();
+    Assert(!waiting.run, "no run 0.1 s after the second failure");
+    Assert(waiting.wait == ActiveLoop::WaitReason::kBackoff, "the wait is the backoff");
+    Assert(waiting.notBefore == end + 2s,
+           "a shorter cooldown does not shorten the backoff: notBefore is " +
+               Milliseconds(waiting.notBefore - end) + " after the chain's end");
+
+    // The cooldown rises past the backoff: it governs.
+    loop.Reconfigure(ActiveLoop::Config{5000U, 0U, 0U});
+    waiting = loop.OpenStep();
+    Assert(!waiting.run && waiting.wait == ActiveLoop::WaitReason::kBackoff,
+           "still a backoff wait");
+    Assert(waiting.notBefore == end + 5s,
+           "a cooldown past the backoff governs: notBefore is " +
+               Milliseconds(waiting.notBefore - end) + " after the chain's end");
+
+    clock.Advance(5s);
+    Assert(loop.OpenStep().run, "run 3 opens once the longer wait is over");
+}
+
+void TestReconfigureDuringAStepAppliesWhenItCloses() {
+    std::cout << "[ActiveLoopTests] a step in flight takes new fields when it closes\n";
+    FakeClock clock;
+    clock.SetWall(WallAt(24 * 100 + 12));
+    ActiveDailyLedger ledger;
+    ActiveLoop loop(clock, ledger, "agent-inflight", ActiveLoop::Config{0U, 0U, 0U});
+
+    Assert(loop.OpenStep().run, "run 1 opens");
+    loop.Reconfigure(ActiveLoop::Config{30000U, 1U, 0U});
+    Assert(loop.Status().chainRunning, "the step is still running");
+    Assert(loop.Status().notBefore == std::chrono::steady_clock::time_point{},
+           "a step in flight has its schedule left alone");
+
+    clock.Advance(7s);
+    const auto end = clock.SteadyNow();
+    Assert(loop.RecordRun(ActiveLoop::Outcome::kProgress), "run 1 is reported");
+    Assert(loop.Status().notBefore == end + 30s,
+           "the wait that closes the step uses the new cooldown");
+    clock.Advance(30s);
+    const auto capped = loop.OpenStep();
+    Assert(capped.stop == ActiveLoop::StopReason::kStepCap,
+           "and the new step cap is applied at the next decision");
+    Assert(loop.Status().stepsTaken == 1, "the cap counts the run that was in flight");
+}
+
+void TestReconfigureAsksARaisedBudgetAgain() {
+    std::cout << "[ActiveLoopTests] a raised budget is asked again\n";
+    FakeClock clock;
+    clock.SetWall(WallAt(24 * 100 + 12));
+    ActiveDailyLedger ledger;
+    ActiveLoop loop(clock, ledger, "agent-budget", ActiveLoop::Config{0U, 0U, 1U});
+
+    Assert(loop.OpenStep().run, "run 1 opens on a budget of 1");
+    Assert(loop.RecordRun(ActiveLoop::Outcome::kProgress), "run 1 is reported");
+    const auto spent = loop.OpenStep();
+    Assert(!spent.run && spent.wait == ActiveLoop::WaitReason::kDailyBudget,
+           "the second run waits for the next day");
+
+    // The same budget again: nothing changes, the wait stands.
+    loop.Reconfigure(ActiveLoop::Config{0U, 0U, 1U});
+    auto waiting = loop.OpenStep();
+    Assert(!waiting.run, "an unchanged budget keeps the wait");
+    Assert(waiting.notBefore == spent.notBefore, "and the same deadline");
+
+    // Raised to 3: the wait ends, and the budget — asked again — admits.
+    loop.Reconfigure(ActiveLoop::Config{0U, 0U, 3U});
+    Assert(loop.OpenStep().run, "a raised budget admits the next run at once");
+    Assert(loop.RecordRun(ActiveLoop::Outcome::kProgress), "run 2 is reported");
+
+    // Lowered back under what is spent: refused again, until the next day.
+    loop.Reconfigure(ActiveLoop::Config{0U, 0U, 1U});
+    const auto denied = loop.OpenStep();
+    Assert(!denied.run && denied.wait == ActiveLoop::WaitReason::kDailyBudget,
+           "a lowered budget refuses again");
+}
+
 int main() {
     std::cout << "[ActiveLoopTests] loop decisions\n";
     TestFirstRunStartsAtOnce();
@@ -640,6 +781,10 @@ int main() {
     TestLedgerRollsOverAndResets();
     TestUtcCalendarHelpers();
     TestSystemClockReadsTheRealClocks();
+    TestReconfigureMeasuresAPendingWaitAgain();
+    TestReconfigureNeverShortensABackoff();
+    TestReconfigureDuringAStepAppliesWhenItCloses();
+    TestReconfigureAsksARaisedBudgetAgain();
 
     if (g_failures == 0) {
         std::cout << "[ActiveLoopTests] ALL PASS\n";

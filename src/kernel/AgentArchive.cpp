@@ -784,6 +784,29 @@ std::string AgentArchiveReader::Read(const std::string& archivePath,
     // 4. Auto-generated (DB-assigned on insert)
     std::string agentId = targetAgentId.empty() ? sourceAgentId : targetAgentId;
 
+    // #295: Replace wipes the agent's sessions by SQL. An Active session
+    // that is live has a worker writing it, and a flush is an upsert: the
+    // wipe would be undone behind the import's back, and turns written
+    // through the old object could land on a session the import created
+    // under the same id. Refuse, as the agent delete route refuses a live
+    // session, and say how to clear it.
+    if (mode == ImportMode::Replace) {
+        auto live = m_store->Prepare(
+            "SELECT COUNT(*) FROM sessions WHERE agent_id = ? AND session_type = 'active' "
+            "AND terminated = 0");
+        if (live) {
+            live->BindText(1, agentId);
+            if (live->Step() && live->ColumnInt64(0) > 0) {
+                ALOG_ERROR("archive", "replace import refused: agent " << agentId
+                          << " has a live Active session (#295)");
+                return "agent " + agentId + " has a live Active session (active mode is on): "
+                       "switch active.enabled off -- it archives once the chain running ends -- "
+                       "then import again. Replace wipes sessions, and a worker would write "
+                       "this one back.";
+            }
+        }
+    }
+
     // Handle import mode
     if (mode == ImportMode::Replace) {
         m_store->Exec("DELETE FROM observations WHERE agent_id = '" + agentId + "'");
