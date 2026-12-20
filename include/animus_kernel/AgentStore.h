@@ -27,6 +27,28 @@ struct AgentBudgetConfig {
     std::uint32_t maxToolResultChars{75000};       // Max chars per tool result before truncation (~25k tokens)
 };
 
+// #295 active mode — configuration carried on the agent record: one nested
+// "active" object in the admin API, seven columns in the agents table.
+//
+// A step is one chain run: one resubmission of the Active session's history.
+// A chain run can hold several model calls (tool loops), bounded by the
+// agent's ordinary chain budgets — so the ledger counts both.
+//
+// The governor defaults are the pilot's hard bounds (devex-pilot-plan.md):
+// enabled with nothing else changed, a session runs bounded. 0 on the three
+// governor fields means unlimited; widening them is a deliberate config act.
+struct AgentActiveConfig {
+    bool enabled{false};                 // Off by default: switching it on is a deliberate act
+    std::string model;                   // "provider/model", or a bare model name on the agent's
+                                         // default provider. Empty = the agent's default.
+    std::uint32_t cooldownMs{0};         // Gap between one chain run's end and the next resubmission.
+                                         // 0 = the continuous form (owner ruling, Nov 12).
+    std::string missionText;             // The Active session's one user message. Empty = kernel default.
+    std::uint32_t maxSteps{20};          // Chain runs per Active session; 0 = unlimited.
+    std::uint32_t dailyStepBudget{200};  // Chain runs per UTC day for this agent; 0 = unlimited.
+    std::uint32_t maxCompletionTokens{2000};  // Per model call, reasoning included; 0 = provider default.
+};
+
 struct Agent {
     std::string id;                    // Server-generated agent fingerprint (MD5 hex)
     int64_t numeric_id{0};            // Auto-increment DB id, used for foreign-key joins with MemoryFiles etc.
@@ -82,6 +104,9 @@ struct Agent {
 
     // Tiered turn storage: age threshold in days for archiving turns (0 = keep forever)
     std::uint32_t max_turn_age_days{0};
+
+    // Active mode (#295): a continuously operating, self-directed session.
+    AgentActiveConfig active{};
 };
 
 // ============================================================================

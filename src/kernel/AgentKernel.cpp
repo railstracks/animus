@@ -97,6 +97,7 @@
 #include "animus_kernel/SessionTagsStore.h"
 #include "animus_kernel/PromptLogStore.h"
 #include "animus_kernel/ContextProviderRegistry.h"
+#include "animus_kernel/ActiveRuntime.h"
 #include "animus_kernel/context/IdentityProvider.h"
 #include "animus_kernel/context/SessionNotesProvider.h"
 #include "animus_kernel/context/ChannelContextProvider.h"
@@ -129,6 +130,49 @@ std::string ExtractPlatformType(const std::string& platformId) {
 
 } // anonymous namespace
 
+// ---------------------------------------------------------------------------
+// #295 active mode
+// ---------------------------------------------------------------------------
+
+// What the active runtime reads about providers, resolved exactly as a
+// channel dispatch resolves them (ExecuteChannelDispatch): the admin
+// server's provider state for the registry key and the default model, and
+// the kernel's own context-window resolution for the agent. One resolver:
+// the loop has no second copy to drift.
+class AgentKernel::ActiveSource final : public ActiveProviderSource {
+public:
+    explicit ActiveSource(const AgentKernel& kernel) : m_kernel(kernel) {}
+
+    std::string DefaultProviderId() const override {
+        return m_kernel.m_adminServer ? m_kernel.m_adminServer->GetDefaultProviderId()
+                                      : std::string();
+    }
+
+    ActiveProviderInfo Provider(const std::string& providerId) const override {
+        ActiveProviderInfo info;
+        if (m_kernel.m_adminServer) {
+            const auto state = m_kernel.m_adminServer->GetProvider(providerId);
+            if (state) {
+                info.registryKey = state->providerType.empty() ? state->providerId
+                                                               : state->providerType;
+                info.defaultModel = state->defaultModel;
+            }
+        }
+        if (info.registryKey.empty()) info.registryKey = providerId;
+        return info;
+    }
+
+    std::uint32_t ContextWindow(const std::string& agentId, const std::string& providerId,
+                                const std::string& model) const override {
+        // A window is a token count in the thousands; it fits.
+        return static_cast<std::uint32_t>(
+            m_kernel.ResolveContextWindow(agentId, providerId, model));
+    }
+
+private:
+    const AgentKernel& m_kernel;
+};
+
 AgentKernel::AgentKernel()
     : m_moduleManager(nullptr)
     , m_adminServer(nullptr)
@@ -155,6 +199,11 @@ AgentKernel::AgentKernel()
 
 AgentKernel::~AgentKernel() {
     Stop();
+
+    // #295: the loop is freed before the chain runner and session store its
+    // workers used. Stop() above has already ended every worker.
+    m_activeRuntime.reset();
+    m_activeSource.reset();
 
     delete m_channelManager; m_channelManager = nullptr;
     if (m_messageQueue) { m_messageQueue->Shutdown(); m_messageQueue.reset(); }
@@ -1852,6 +1901,21 @@ bool AgentKernel::Start(const KernelConfig& config, std::string* error) {
 
     m_running = true;
 
+    // #295 active mode: one worker per agent whose active switch is on. The
+    // runtime reads the agent store itself, so every path that flips the
+    // switch — the admin API, archive import, the agent's own self-edit —
+    // is picked up on its next tick, and a session an earlier run left live
+    // is resumed rather than duplicated.
+    if (m_chainRunner && m_sessionManager) {
+        m_activeSource = std::make_unique<ActiveSource>(*this);
+        m_activeRuntime = std::make_unique<ActiveRuntime>(
+            *m_chainRunner, *m_sessionManager, m_agentStore, m_providerThrottle,
+            m_compactionService);
+        m_activeRuntime->SetProviderSource(m_activeSource.get());
+        m_activeRuntime->SetIdentity(m_config.agent.identity);
+        m_activeRuntime->Start();
+    }
+
     // Compute pending embeddings after all stores are initialized
     if (m_embeddingService && m_embeddingService->IsAvailable()) {
         m_jobs.Enqueue([this]() {
@@ -2613,6 +2677,14 @@ void AgentKernel::RegisterBuiltinTools(const KernelConfig& config) {
 void AgentKernel::Stop() {
     if (!m_running) {
         return;
+    }
+
+    // #295: the loop first. Its stop signal ends a running chain at its next
+    // step boundary while every service a tool of that chain may still call
+    // is up; a worker whose agent was switched off just before finishes its
+    // chain and archives here.
+    if (m_activeRuntime) {
+        m_activeRuntime->Stop();
     }
 
     if (m_adminServer) {

@@ -20,6 +20,8 @@ export const dashboard = {
     empty: 'No sessions yet.',
     startChat: 'Start a chat →',
     messages: 'msgs',
+    activeMode: 'Active mode',
+    activeModeHint: "The agent's own loop of steps. It takes no messages."
   },
   // Memory card
   memory: {

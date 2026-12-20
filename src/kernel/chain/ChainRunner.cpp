@@ -238,6 +238,27 @@ void ChainRunner::ResolveAgentOverrides(
 // Non-streaming on session — pre-resolved overload (preferred)
 // ============================================================================
 
+// #295: the Active session has one writer, the active runtime. Its only
+// user message is the mission text, which the runtime stores on a session
+// that has never carried a chain; every later step resubmits the history
+// as it stands. A chain asked to store a user message on one is routed
+// wrong, so it refuses before writing anything. The message itself stays
+// out of the log.
+static bool RefusesActiveSessionUserTurn(const SessionAccess& session,
+                                         const ExecutionRequest& req,
+                                         const std::string& userMessage,
+                                         ChainResult* result) {
+    if (req.skipUserTurn || session.SessionType() != kActiveSessionType) {
+        return false;
+    }
+    result->error = "an Active session takes no user message: its one user message is its "
+                    "mission text, and every step resubmits the history as it stands";
+    ALOG_ERROR("chain", "refused to store a user message on the Active session: session="
+              << session.Id() << " agent=" << session.AgentId()
+              << " message_bytes=" << userMessage.size());
+    return true;
+}
+
 ChainResult ChainRunner::ExecuteOnSession(
     SessionAccess& session,
     const std::string& userMessage,
@@ -251,6 +272,10 @@ ChainResult ChainRunner::ExecuteOnSession(
 
     // Store user turn — skipped on a resubmit (#295), where the stored
     // history goes back as it stands.
+    // #295, one writer: an Active session takes none, resubmit or not.
+    if (RefusesActiveSessionUserTurn(session, req, userMessage, &result)) {
+        return result;
+    }
     if (!req.skipUserTurn) {
         SessionTurn userTurn;
         userTurn.role = "user";
@@ -300,7 +325,8 @@ ChainResult ChainRunner::ExecuteOnSession(
         // Assemble prompt
         auto assembly = m_assembler.BuildFromAccess(
             session, "", resolvedSystemPrompt,
-            req.model, req.contextWindow);
+            req.model, req.contextWindow,
+            PromptAssembler::kDefaultCompactionThreshold, req.maxCompletionTokens);
         // Non-streaming execution must request a non-stream response body.
         assembly.request.stream = false;
 
@@ -445,6 +471,31 @@ ChainResult ChainRunner::ExecuteOnSession(
 }
 
 // ============================================================================
+// Request resolution (#295 active mode) — the legacy overloads' request,
+// built without running anything
+// ============================================================================
+
+ExecutionRequest ChainRunner::BuildResolvedRequest(
+    const SessionAccess& session,
+    const std::string& systemPrompt,
+    const std::string& providerId,
+    const std::string& configId,
+    const std::string& model,
+    std::size_t contextWindowTokens,
+    const std::string& reasoningEffortOverride,
+    bool reasoningEnabledOverride,
+    bool hasReasoningEnabledOverride,
+    const std::string& author) const {
+
+    ExecutionRequest req;
+    ResolveAgentOverrides(session, systemPrompt, providerId, configId, model,
+                          contextWindowTokens, hasReasoningEnabledOverride,
+                          reasoningEnabledOverride, reasoningEffortOverride, req);
+    req.author = author;  // #133: attribution onto the stored user turn
+    return req;
+}
+
+// ============================================================================
 // Resubmit (#295 active mode) — the stored history, no new user turn
 // ============================================================================
 
@@ -481,11 +532,10 @@ ChainResult ChainRunner::ExecuteOnSession(
     bool hasReasoningEnabledOverride,
     const std::string& author) {
 
-    ExecutionRequest req;
-    ResolveAgentOverrides(session, systemPrompt, providerId, configId, model,
-                          contextWindowTokens, hasReasoningEnabledOverride,
-                          reasoningEnabledOverride, reasoningEffortOverride, req);
-    req.author = author;  // #133: attribution onto the stored user turn
+    ExecutionRequest req = BuildResolvedRequest(
+        session, systemPrompt, providerId, configId, model, contextWindowTokens,
+        reasoningEffortOverride, reasoningEnabledOverride,
+        hasReasoningEnabledOverride, author);
     return ExecuteOnSession(session, userMessage, req,
                             thinkingCallback, toolCallCallback, assistantMessageCallback);
 }
@@ -510,6 +560,10 @@ ChainResult ChainRunner::ExecuteStreamingOnSession(
 
     // Store user turn — skipped on a resubmit (#295), where the stored
     // history goes back as it stands.
+    // #295, one writer: an Active session takes none, resubmit or not.
+    if (RefusesActiveSessionUserTurn(session, req, userMessage, &result)) {
+        return result;
+    }
     if (!req.skipUserTurn) {
         SessionTurn userTurn;
         userTurn.role = "user";
@@ -563,7 +617,8 @@ ChainResult ChainRunner::ExecuteStreamingOnSession(
         // Assemble prompt
         auto assembly = m_assembler.BuildFromAccess(
             session, "", resolvedSystemPrompt,
-            req.model, req.contextWindow);
+            req.model, req.contextWindow,
+            PromptAssembler::kDefaultCompactionThreshold, req.maxCompletionTokens);
         assembly.request.stream = true;
 
         // Inject per-step runtime context for temporal awareness

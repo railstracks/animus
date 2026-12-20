@@ -21,6 +21,12 @@ struct SessionKey {
     std::string ToString() const;
 };
 
+// #295: the type of an Active session (docs/design/active-mode.md). Its one
+// user message is the mission text, which the active runtime stores; the
+// loop resubmits the stored history as it stands. Nothing else writes a user
+// turn into it, and nothing deletes it while it is live.
+inline constexpr const char* kActiveSessionType = "active";
+
 struct SessionTurn {
     SessionTurnId turn_id{0};
     std::string role;     // "user" / "assistant" / "system" / "tool"

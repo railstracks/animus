@@ -46,6 +46,11 @@ public:
     std::shared_ptr<Session> FindByKey(const SessionKey& key) override;
     std::shared_ptr<Session> FindByConversationId(
         const std::string& conversationId) override;
+    // #295: the SQL half of the live-by-type-and-agent lookup. Returns the
+    // cached object when the id is in the cache: the active runtime writes
+    // through it, and FlushSession persists the first object it finds.
+    std::shared_ptr<Session> FindLiveByTypeAndAgent(
+        const std::string& sessionType, const std::string& agentId) override;
     std::vector<TurnHit> SearchTurns(const std::string& agentId,
                                      const std::string& needle,
                                      std::size_t limit) override;
@@ -53,6 +58,8 @@ public:
 
     bool DeleteById(SessionId id) override;
     void FlushSession(SessionId id) override;
+    // #295: drop the cached object for an id. The row stays as it is.
+    bool ForgetObject(SessionId id) override;
 
     std::vector<UnprocessedTurn> GetUnprocessedTurns(
         const std::string& agentId, int limit) override;

@@ -790,6 +790,36 @@ std::shared_ptr<Session> SqliteSessionStore::FindByConversationId(
     return session;
 }
 
+std::shared_ptr<Session> SqliteSessionStore::FindLiveByTypeAndAgent(
+        const std::string& sessionType, const std::string& agentId) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    SessionId id = 0;
+    {
+        auto stmt = m_store->Prepare(
+            "SELECT id FROM sessions "
+            "WHERE session_type = ? AND agent_id = ? AND terminated = 0 "
+            "ORDER BY last_active_unix_ms DESC LIMIT 1");
+        if (!stmt) return nullptr;
+        stmt->BindText(1, sessionType);
+        stmt->BindText(2, agentId);
+        if (!stmt->Step()) return nullptr;
+        id = static_cast<SessionId>(stmt->ColumnInt64(0));
+    }
+
+    // The cached object when there is one. Unlike the reads above, this
+    // lookup's caller writes through what it gets, and FlushSession persists
+    // the first object it finds for an id: a second object for the same id
+    // would take the writes and never be flushed.
+    for (auto& entry : m_entries) {
+        if (entry.session->Id() == id) return entry.session;
+    }
+
+    auto session = LoadFromDbById(id);
+    if (session) m_entries.push_back({session});
+    return session;
+}
+
 std::vector<ISessionStore::TurnHit> SqliteSessionStore::SearchTurns(
         const std::string& agentId,
         const std::string& needle,
@@ -980,6 +1010,17 @@ void SqliteSessionStore::FlushSession(SessionId id) {
         }
     }
     std::cerr << "[session-store] FlushSession: session " << id << " not found in " << m_entries.size() << " entries\n";
+}
+
+bool SqliteSessionStore::ForgetObject(SessionId id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (auto it = m_entries.begin(); it != m_entries.end(); ++it) {
+        if (it->session->Id() == id) {
+            m_entries.erase(it);
+            return true;
+        }
+    }
+    return false;
 }
 
 

@@ -16,6 +16,8 @@ interface SessionSummary {
   thread_id: string;
   message_count: number;
   last_active_unix_ms: number;
+  // "active" for the Active session (#295); empty for an ordinary one.
+  session_type: string;
 }
 
 interface AgentOption {
@@ -317,13 +319,25 @@ const activeContext = computed<SessionContextState>(() => {
 
 const wsStateLabel = computed(() => t(`chat.status.${wsState.value}`));
 
+// The Active session (#295) is typed "active". That is not the wire's
+// "status": "active", which only says a session is not terminated, of any type.
+function isActiveSession(session: SessionSummary): boolean {
+  return session.session_type === 'active';
+}
+
+// An Active session's source is a key built for the store ("active:<agent>:<ms>"),
+// not a channel: the mode's name stands in for it.
+function sessionSourceLabel(session: SessionSummary): string {
+  return isActiveSession(session) ? t('chat.sidebarTabs.activeMode') : session.source;
+}
+
 const sessionItems = computed(() => {
   const base = [{ title: t('chat.newSession'), value: 'new' }];
   const mapped = sessions.value
     .slice()
     .sort((a, b) => b.last_active_unix_ms - a.last_active_unix_ms)
     .map((s) => ({
-      title: `#${s.id} • ${s.source} (${s.message_count})`,
+      title: `#${s.id} • ${sessionSourceLabel(s)} (${s.message_count})`,
       value: s.id
     }));
   return base.concat(mapped);
@@ -1117,7 +1131,8 @@ function handleSocketMessage(payload: unknown): void {
           last_active_unix_ms:
             typeof obj.last_active_unix_ms === 'number'
               ? obj.last_active_unix_ms
-              : Number(obj.last_active_unix_ms ?? 0)
+              : Number(obj.last_active_unix_ms ?? 0),
+          session_type: asString(obj.session_type)
         } satisfies SessionSummary;
       })
       .filter((session) => session.id.length > 0);
@@ -2056,7 +2071,22 @@ watch(sessionSearch, () => {
                   rounded="lg"
                   @click="selectSessionFromSidebar(session.id)"
                 >
-                  <v-list-item-title>#{{ session.id }} • {{ session.source }}</v-list-item-title>
+                  <v-list-item-title>
+                    #{{ session.id }}
+                    <v-chip
+                      v-if="isActiveSession(session)"
+                      size="x-small"
+                      variant="flat"
+                      color="secondary"
+                      density="compact"
+                      prepend-icon="mdi-refresh-auto"
+                      class="ml-2"
+                      :title="t('chat.sidebarTabs.activeModeHint')"
+                    >
+                      {{ t('chat.sidebarTabs.activeMode') }}
+                    </v-chip>
+                    <template v-else>• {{ session.source }}</template>
+                  </v-list-item-title>
                   <v-list-item-subtitle>
                     {{ session.message_count }} {{ t('chat.sidebarTabs.messages') }} •
                     {{ new Date(session.last_active_unix_ms).toLocaleString() }}
