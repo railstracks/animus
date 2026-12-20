@@ -42,6 +42,17 @@ interface AgentReasoningConfig {
   effort: string;
 }
 
+// #295: the Active-mode settings PATCHed under the agent's "active" key.
+interface AgentActiveConfig {
+  enabled: boolean;
+  model: string;
+  cooldown_ms: number;
+  mission_text: string;
+  max_steps: number;
+  daily_step_budget: number;
+  max_completion_tokens: number;
+}
+
 interface Agent {
   id: string;
   name: string;
@@ -75,6 +86,7 @@ interface Agent {
   updated_at_unix_ms: number;
   pad_context: boolean;
   context_window: number;
+  active?: AgentActiveConfig;
 }
 
 interface ProviderInfo {
@@ -143,6 +155,13 @@ const formData = ref({
   enabled_tools: [] as string[],
   allowed_nodes: [] as string[],
   tool_configs: {} as Record<string, unknown>,
+  active_enabled: false,
+  active_model: '',
+  active_cooldown_ms: 3000,
+  active_mission_text: '',
+  active_max_steps: 20,
+  active_daily_step_budget: 200,
+  active_max_completion_tokens: 2000,
 });
 
 const isNew = computed(() => !editingAgent.value);
@@ -354,6 +373,13 @@ function openCreate() {
     enabled_tools: [],
     allowed_nodes: [],
     tool_configs: {},
+    active_enabled: false,
+    active_model: '',
+    active_cooldown_ms: 3000,
+    active_mission_text: '',
+    active_max_steps: 20,
+    active_daily_step_budget: 200,
+    active_max_completion_tokens: 2000,
   };
   const provider = providers.value.find((p) => p.provider_id === formData.value.model_provider);
   if (provider?.default_model) {
@@ -403,6 +429,13 @@ function openEdit(a: Agent) {
     enabled_tools: [...a.enabled_tools],
     allowed_nodes: [...(a.allowed_nodes || [])],
     tool_configs: JSON.parse(JSON.stringify(a.tool_configs || {})),
+    active_enabled: a.active?.enabled ?? false,
+    active_model: a.active?.model || '',
+    active_cooldown_ms: a.active?.cooldown_ms ?? 3000,
+    active_mission_text: a.active?.mission_text || '',
+    active_max_steps: a.active?.max_steps ?? 20,
+    active_daily_step_budget: a.active?.daily_step_budget ?? 200,
+    active_max_completion_tokens: a.active?.max_completion_tokens ?? 2000,
   };
   void loadModelsForProvider(formData.value.model_provider, formData.value.model_id);
   showForm.value = true;
@@ -410,13 +443,72 @@ function openEdit(a: Agent) {
 
 function closeForm() {
   showForm.value = false;
+  showActiveWarning.value = false;
   editingAgent.value = null;
+}
+
+// ---------------------------------------------------------------------------
+// Active mode (#295): the switch warns before it goes on, and blank limits
+// refuse to save (the server reads 0 as "no limit"; a blank is not a 0).
+// ---------------------------------------------------------------------------
+
+const showActiveWarning = ref(false);
+const activeLimitsTouched = ref(false);
+
+function isWholeNumber(v: unknown): boolean {
+  return /^\d+$/.test(String(v ?? '').trim());
+}
+
+function activeLimitsValid(): boolean {
+  const f = formData.value;
+  return [
+    f.active_cooldown_ms,
+    f.active_max_steps,
+    f.active_daily_step_budget,
+    f.active_max_completion_tokens,
+  ].every(isWholeNumber);
+}
+
+function activeLimitError(v: unknown): string {
+  return activeLimitsTouched.value && !isWholeNumber(v)
+    ? t('agents.errors.activeLimits')
+    : '';
+}
+
+// The switch is controlled: enabling opens the warning dialog and only
+// confirmActiveEnable() turns the model on (design: warn before it runs).
+function onActiveEnabledInput(v: boolean | null) {
+  if (v === true) {
+    showActiveWarning.value = true;
+  } else {
+    formData.value.active_enabled = false;
+  }
+}
+
+function confirmActiveEnable() {
+  showActiveWarning.value = false;
+  activeLimitsTouched.value = true;
+  if (!activeLimitsValid()) {
+    formTab.value = 'active';
+    return;
+  }
+  formData.value.active_enabled = true;
+}
+
+function cancelActiveEnable() {
+  showActiveWarning.value = false;
 }
 
 async function submitForm() {
   try {
     if (!formData.value.model_provider || !formData.value.model_id) {
       error.value = t('agents.errors.providerModelRequired');
+      return;
+    }
+
+    activeLimitsTouched.value = true;
+    if (!activeLimitsValid()) {
+      formTab.value = 'active';
       return;
     }
 
@@ -462,6 +554,15 @@ async function submitForm() {
       review_model: formData.value.review_model || '',
       session_report_provider: formData.value.session_report_provider || '',
       session_report_model: formData.value.session_report_model || '',
+      active: {
+        enabled: formData.value.active_enabled,
+        model: formData.value.active_model || '',
+        cooldown_ms: Number(formData.value.active_cooldown_ms),
+        mission_text: formData.value.active_mission_text,
+        max_steps: Number(formData.value.active_max_steps),
+        daily_step_budget: Number(formData.value.active_daily_step_budget),
+        max_completion_tokens: Number(formData.value.active_max_completion_tokens),
+      },
     };
 
     let savedId = formData.value.id;
@@ -842,7 +943,7 @@ watch(() => formData.value.session_report_provider, (v) => loadConsolidationMode
     </v-card-text>
 
     <!-- Agent Create/Edit Dialog -->
-    <v-dialog v-model="showForm" max-width="720" scrollable>
+    <v-dialog v-model="showForm" max-width="860" scrollable>
       <v-card>
         <v-card-title>
           {{ isNew ? t('agents.form.createTitle') : t('agents.form.editTitle', { id: formData.id }) }}
@@ -854,6 +955,7 @@ watch(() => formData.value.session_report_provider, (v) => loadConsolidationMode
             <v-tab value="model">{{ t('agents.form.tabs.model') }}</v-tab>
             <v-tab value="consolidation">Consolidation</v-tab>
             <v-tab value="reasoning">{{ t('agents.form.tabs.reasoning') }}</v-tab>
+            <v-tab value="active">{{ t('agents.form.tabs.active') }}</v-tab>
             <v-tab value="budget">{{ t('agents.form.tabs.budget') }}</v-tab>
             <v-tab value="tools">{{ t('agents.form.tabs.tools') }}</v-tab>
           </v-tabs>
@@ -1024,6 +1126,61 @@ watch(() => formData.value.session_report_provider, (v) => loadConsolidationMode
                 :label="t('agents.form.padContext')"
                 color="primary"
                 class="mt-4"
+              />
+            </v-tabs-window-item>
+
+            <!-- Active mode (#295) -->
+            <v-tabs-window-item value="active">
+              <v-switch :model-value="formData.active_enabled"
+                :label="t('agents.form.activeEnabled')"
+                :hint="t('agents.form.activeEnabledHint')"
+                color="warning"
+                persistent-hint
+                @update:model-value="onActiveEnabledInput"
+              />
+              <p class="text-body-2 text-medium-emphasis mt-4 mb-2">
+                {{ t('agents.form.activeIntro') }}
+              </p>
+              <v-text-field v-model="formData.active_cooldown_ms"
+                :label="t('agents.form.activeCooldown')"
+                :hint="t('agents.form.activeCooldownHint')"
+                :error-messages="activeLimitError(formData.active_cooldown_ms)"
+                type="number"
+                persistent-hint
+              />
+              <v-text-field v-model="formData.active_max_steps"
+                :label="t('agents.form.activeMaxSteps')"
+                :hint="t('agents.form.activeMaxStepsHint')"
+                :error-messages="activeLimitError(formData.active_max_steps)"
+                type="number"
+                persistent-hint
+              />
+              <v-text-field v-model="formData.active_daily_step_budget"
+                :label="t('agents.form.activeDailyStepBudget')"
+                :hint="t('agents.form.activeDailyStepBudgetHint')"
+                :error-messages="activeLimitError(formData.active_daily_step_budget)"
+                type="number"
+                persistent-hint
+              />
+              <v-text-field v-model="formData.active_max_completion_tokens"
+                :label="t('agents.form.activeMaxCompletionTokens')"
+                :hint="t('agents.form.activeMaxCompletionTokensHint')"
+                :error-messages="activeLimitError(formData.active_max_completion_tokens)"
+                type="number"
+                persistent-hint
+              />
+              <v-text-field v-model="formData.active_model"
+                :label="t('agents.form.activeModel')"
+                :hint="t('agents.form.activeModelHint')"
+                persistent-hint
+                clearable
+              />
+              <v-textarea v-model="formData.active_mission_text"
+                :label="t('agents.form.activeMission')"
+                :hint="t('agents.form.activeMissionHint')"
+                persistent-hint
+                rows="4"
+                auto-grow
               />
             </v-tabs-window-item>
 
@@ -1346,6 +1503,28 @@ watch(() => formData.value.session_report_provider, (v) => loadConsolidationMode
           </v-btn>
           <v-btn color="primary" @click="submitForm">
             {{ isNew ? t('agents.form.create') : t('agents.form.save') }}
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
+    <!-- Active mode warning (#295) -->
+    <v-dialog v-model="showActiveWarning" max-width="560">
+      <v-card>
+        <v-card-title class="text-h6">
+          {{ t('agents.form.activeWarningTitle') }}
+        </v-card-title>
+        <v-card-text class="text-body-2 pb-0">
+          <p class="mb-3">{{ t('agents.form.activeWarningBody') }}</p>
+          <p class="text-medium-emphasis mb-0">{{ t('agents.form.activeWarningAdvice') }}</p>
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" @click="cancelActiveEnable">
+            {{ t('agents.form.cancel') }}
+          </v-btn>
+          <v-btn color="warning" variant="flat" @click="confirmActiveEnable">
+            {{ t('agents.form.activeWarningConfirm') }}
           </v-btn>
         </v-card-actions>
       </v-card>

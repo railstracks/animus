@@ -32,6 +32,7 @@ export const agents = {
         identity: 'זהות',
         model: 'דגם',
         reasoning: 'נימוק',
+        active: "מצב פעיל",
         budget: 'תקציב',
         tools: 'כלים'
       },
@@ -81,6 +82,25 @@ export const agents = {
       enableAll: 'אפשר הכל',
       clearAll: 'נקה הכל',
       noToolsLoaded: 'לא נטענו כלים. הפעל את הליבה כדי לרשום כלים.',
+      activeEnabled: "מצב פעיל",
+      activeEnabledHint: "לולאת הצעדים של הסוכן עצמו: מריץ צעד, ממתין, מריץ את הבא. הוא לא מקבל הודעות.",
+      activeIntro: "כשמופעל, הסוכן מחזיק סשן משלו ומריץ אותו בלי שאף אחד כותב אליו, עם הכלים של הסוכן הזה. להגדיר את המספרים למטה לפני ההפעלה — הם נשמרים יחד עם הסוכן.",
+      activeCooldown: "המתנה בין צעדים (ms)",
+      activeCooldownHint: "כמה לחכות אחרי סיום צעד לפני שהבא מתחיל. 0 = בלי המתנה.",
+      activeMaxSteps: "צעדים לכל סשן פעיל",
+      activeMaxStepsHint: "הסשן הפעיל נשמר לארכיון אחרי מספר הצעדים הזה, והסוכן נשאר מופסק עד שהמתג הזה כובה ומודלק שוב. 0 = בלי הגבלה.",
+      activeDailyStepBudget: "צעדים ביום",
+      activeDailyStepBudgetHint: "כמה צעדים הסוכן הזה יכול להריץ ביום UTC אחד. 0 = בלי הגבלה.",
+      activeMaxCompletionTokens: "מקסימום טוקנים להשלמה לכל צעד",
+      activeMaxCompletionTokensHint: "לכל קריאת מודל, כולל חשיבה. 0 = ברירת המחדל של הספק.",
+      activeModel: "דריסת מודל לסשן הפעיל",
+      activeModelHint: "להשאיר ריק כדי להשתמש במודל של הסוכן הזה. אחרת «provider/model_id», או מזהה מודל אצל הספק של הסוכן הזה.",
+      activeMission: "משימה",
+      activeMissionHint: "ההודעה היחידה שהסשן הפעיל מקבל. להשאיר ריק למשימת ברירת המחדל של הליבה.",
+      activeWarningTitle: "להפעיל את המצב הפעיל?",
+      activeWarningBody: "הסוכן הזה יתחיל סשן משלו וימשיך להריץ צעדים — כל צעד הרצה מלאה של השרשרת שלו — עד שיכובה, עד הגעה למגבלת הצעדים או עד גמר הצעדים היומיים.",
+      activeWarningAdvice: "הוא פועל עם הכלים של הסוכן הזה ביוזמתו. המתנה של 0 מריצה צעדים ברצף.",
+      activeWarningConfirm: "להפעיל",
       create: 'צור',
       save: 'שמור',
       cancel: 'בטל'
@@ -90,6 +110,7 @@ export const agents = {
     deleteSuccess: 'הסוכן "{id}" נמחק.',
     errors: {
       loadFailed: 'טעינת הסוכנים נכשלה',
-      providerModelRequired: 'נדרש ספק ודגם.'
+      providerModelRequired: 'נדרש ספק ודגם.',
+      activeLimits: "להזין מספר שלם, 0 ומעלה (0 = בלי הגבלה).",
     }
   } as const;

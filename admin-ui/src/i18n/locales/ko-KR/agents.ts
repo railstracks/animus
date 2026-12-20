@@ -32,6 +32,7 @@ export const agents = {
         identity: '아이덴티티',
         model: '모델',
         reasoning: '추론',
+        active: "액티브 모드",
         budget: '예산',
         tools: '도구'
       },
@@ -81,6 +82,25 @@ export const agents = {
       enableAll: '모두 활성화',
       clearAll: '모두 지우기',
       noToolsLoaded: '로드된 도구가 없습니다. 도구를 등록하려면 커널을 시작하세요.',
+      activeEnabled: "액티브 모드",
+      activeEnabledHint: "에이전트 자신의 단계 루프: 한 단계를 실행하고, 대기하고, 다음을 실행합니다. 메시지를 받지 않습니다.",
+      activeIntro: "켜면 에이전트는 누구의 메시지도 없이 자신의 세션을 유지하며 실행하고, 이 에이전트의 도구를 사용합니다. 켜기 전에 아래 수치를 먼저 설정하세요 — 에이전트와 함께 저장됩니다.",
+      activeCooldown: "단계 사이 대기 시간 (ms)",
+      activeCooldownHint: "한 단계가 끝난 후 다음 단계가 시작되기까지 기다리는 시간. 0 = 대기 없음.",
+      activeMaxSteps: "액티브 세션당 단계 수",
+      activeMaxStepsHint: "액티브 세션은 이 단계 수에 도달하면 보관 처리되고, 이 스위치를 끄고 다시 켤 때까지 에이전트는 멈춰 있습니다. 0 = 무제한.",
+      activeDailyStepBudget: "하루 단계 수",
+      activeDailyStepBudgetHint: "이 에이전트가 UTC 하루에 실행할 수 있는 단계 수. 0 = 무제한.",
+      activeMaxCompletionTokens: "단계당 최대 완성 토큰 수",
+      activeMaxCompletionTokensHint: "모델 호출당, 추론 포함. 0 = 공급자 기본값.",
+      activeModel: "액티브 세션 모델 재정의",
+      activeModelHint: "이 에이전트의 모델을 사용하려면 비워 두세요. 그렇지 않으면 «provider/model_id» 또는 이 에이전트 공급자의 모델 ID.",
+      activeMission: "미션",
+      activeMissionHint: "액티브 세션에 주어지는 유일한 메시지. 커널 기본 미션을 사용하려면 비워 두세요.",
+      activeWarningTitle: "액티브 모드를 켭니까?",
+      activeWarningBody: "이 에이전트는 자신의 세션을 시작하고, 스위치를 끄거나 단계 한도에 도달하거나 일일 단계를 소진할 때까지 단계를 계속 실행합니다 — 각 단계는 체인 전체의 한 번 실행입니다.",
+      activeWarningAdvice: "이 에이전트의 도구로 자율적으로 행동합니다. 대기 시간 0은 단계를 연속 실행합니다.",
+      activeWarningConfirm: "켜기",
       create: '만들기',
       save: '저장',
       cancel: '취소'
@@ -90,6 +110,7 @@ export const agents = {
     deleteSuccess: '"{id}" 에이전트가 삭제되었습니다.',
     errors: {
       loadFailed: '에이전트를 로드하지 못했습니다.',
-      providerModelRequired: '공급자와 모델이 필요합니다.'
+      providerModelRequired: '공급자와 모델이 필요합니다.',
+      activeLimits: "0 이상의 정수를 입력하세요 (0 = 무제한).",
     }
   } as const;

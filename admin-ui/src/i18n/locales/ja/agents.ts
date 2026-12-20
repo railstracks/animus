@@ -32,6 +32,7 @@ export const agents = {
         identity: 'アイデンティティ',
         model: 'モデル',
         reasoning: '推論',
+        active: 'アクティブモード',
         budget: '予算',
         tools: 'ツール'
       },
@@ -81,6 +82,25 @@ export const agents = {
       enableAll: 'すべてを有効にする',
       clearAll: 'すべてクリア',
       noToolsLoaded: 'ツールがロードされていません。カーネルを起動してツールを登録します。',
+      activeEnabled: 'アクティブモード',
+      activeEnabledHint: 'エージェント自身のステップループ: 1ステップ実行し、待機し、次を実行します。メッセージは受け取りません。',
+      activeIntro: 'オンにすると、このエージェントは誰からのメッセージもないまま自身のセッションを保持して実行し、このエージェントのツールを使います。オンにする前に下の数値を設定してください。エージェントと一緒に保存されます。',
+      activeCooldown: 'ステップ間のクールダウン（ms）',
+      activeCooldownHint: '1ステップ終了後、次が始まるまでの待ち時間。0 = 待ちなし。',
+      activeMaxSteps: 'アクティブセッションあたりのステップ数',
+      activeMaxStepsHint: 'アクティブセッションはこのステップ数に達するとアーカイブされ、このスイッチをオフにしてからオンにするまでエージェントは停止したままです。0 = 無制限。',
+      activeDailyStepBudget: '1日あたりのステップ数',
+      activeDailyStepBudgetHint: 'このエージェントが1 UTC日あたり実行できるステップ数。0 = 無制限。',
+      activeMaxCompletionTokens: 'ステップあたりの最大補完トークン数',
+      activeMaxCompletionTokensHint: 'モデル呼び出しごと、推論を含む。0 = プロバイダーのデフォルト。',
+      activeModel: 'アクティブセッションのモデル上書き',
+      activeModelHint: '空のままにするとこのエージェントのモデルを使用します。それ以外は「provider/model_id」、またはこのエージェントのプロバイダーのモデルID。',
+      activeMission: 'ミッション',
+      activeMissionHint: 'アクティブセッションに与えられる唯一のメッセージ。空のままにするとカーネルのデフォルトミッション。',
+      activeWarningTitle: 'アクティブモードをオンにしますか？',
+      activeWarningBody: 'このエージェントは自身のセッションを開始し、スイッチをオフにするか、ステップ上限に達するか、1日のステップを使い切るまでステップを実行し続けます。各ステップはチェーン全体の1回の実行です。',
+      activeWarningAdvice: 'このエージェントのツールで自律的に行動します。クールダウン0はステップを連続実行します。',
+      activeWarningConfirm: 'オンにする',
       create: '作成',
       save: '保存',
       cancel: 'キャンセル'
@@ -90,6 +110,7 @@ export const agents = {
     deleteSuccess: 'エージェント「{id}」が削除されました。',
     errors: {
       loadFailed: 'エージェントのロードに失敗しました',
-      providerModelRequired: 'プロバイダーとモデルは必須です。'
+      providerModelRequired: 'プロバイダーとモデルは必須です。',
+      activeLimits: '0以上の整数を入力してください（0 = 無制限）。'
     }
   } as const;

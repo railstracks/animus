@@ -32,6 +32,7 @@ export const agents = {
         identity: 'Kimlik',
         model: 'Modeli',
         reasoning: 'muhakeme',
+        active: "Aktif mod",
         budget: 'Bütçe',
         tools: 'Araçlar'
       },
@@ -81,6 +82,25 @@ export const agents = {
       enableAll: 'Tümünü Etkinleştir',
       clearAll: 'Tümünü Temizle',
       noToolsLoaded: 'Hiçbir alet yüklenmedi. Araçları kaydetmek için çekirdeği başlatın.',
+      activeEnabled: "Aktif mod",
+      activeEnabledHint: "Ajanın kendi adım döngüsü: bir adım yürütür, bekler, sıradakini yürütür. Mesaj almaz.",
+      activeIntro: "Açıkken ajan, kimse kendisine yazmadan, bu ajanın araçlarıyla kendi oturumunu tutar ve yürütür. Açmadan önce aşağıdaki sayıları ayarlayın — ajanla birlikte kaydedilirler.",
+      activeCooldown: "Adımlar arası bekleme (ms)",
+      activeCooldownHint: "Bir adım bittikten sonra sonrakinin başlamasına kadar ne kadar bekleneceği. 0 = bekleme yok.",
+      activeMaxSteps: "Aktif oturum başına adım",
+      activeMaxStepsHint: "Aktif oturum bu adım sayısına ulaşınca arşivlenir ve ajan, bu anahtar kapatılıp tekrar açılana kadar durmuş kalır. 0 = sınırsız.",
+      activeDailyStepBudget: "Günlük adım",
+      activeDailyStepBudgetHint: "Bu ajanın bir UTC gününde yürütebileceği adım sayısı. 0 = sınırsız.",
+      activeMaxCompletionTokens: "Adım başına en fazla tamamlama jetonu",
+      activeMaxCompletionTokensHint: "Model çağrısı başına, akıl yürütme dahil. 0 = sağlayıcının varsayılanı.",
+      activeModel: "Aktif oturum için model geçersiz kılma",
+      activeModelHint: "Bu ajanın modelini kullanmak için boş bırakın. Aksi halde «provider/model_id», ya da bu ajanın sağlayıcısında bir model kimliği.",
+      activeMission: "Görev",
+      activeMissionHint: "Aktif oturuma verilen tek mesaj. Çekirdeğin varsayılan görevi için boş bırakın.",
+      activeWarningTitle: "Aktif mod açılsın mı?",
+      activeWarningBody: "Bu ajan kendi oturumunu başlatır ve adımları yürütmeye devam eder — her adım zincirinin tam bir çalışması — siz kapatana, adım sınırına ulaşana veya günlük adımları tükenene kadar.",
+      activeWarningAdvice: "Bu ajanın araçlarıyla kendi inisiyatifiyle hareket eder. 0 bekleme adımları arka arkaya yürütür.",
+      activeWarningConfirm: "Aç",
       create: 'Oluştur',
       save: 'Kaydet',
       cancel: 'İptal'
@@ -90,6 +110,7 @@ export const agents = {
     deleteSuccess: '"{id}" aracısı silindi.',
     errors: {
       loadFailed: 'Aracılar yüklenemedi',
-      providerModelRequired: 'Sağlayıcı ve model gereklidir.'
+      providerModelRequired: 'Sağlayıcı ve model gereklidir.',
+      activeLimits: "0 veya daha büyük bir tam sayı girin (0 = sınırsız).",
     }
   } as const;

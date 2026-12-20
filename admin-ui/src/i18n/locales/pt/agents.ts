@@ -32,6 +32,7 @@ export const agents = {
         identity: 'Identidade',
         model: 'Modelo',
         reasoning: 'Raciocínio',
+        active: "Modo ativo",
         budget: 'Orçamento',
         tools: 'Ferramentas'
       },
@@ -81,6 +82,25 @@ export const agents = {
       enableAll: 'Habilitar tudo',
       clearAll: 'Limpar tudo',
       noToolsLoaded: 'Nenhuma ferramenta carregada. Inicie o kernel para registrar ferramentas.',
+      activeEnabled: "Modo ativo",
+      activeEnabledHint: "O próprio laço de passos do agente: executa um passo, espera, executa o próximo. Ele não recebe mensagens.",
+      activeIntro: "Ativado, o agente mantém uma sessão própria e a executa sem que ninguém o contacte, com as ferramentas deste agente. Ajustar os números abaixo antes de ativar — eles são salvos com o agente.",
+      activeCooldown: "Intervalo entre passos (ms)",
+      activeCooldownHint: "Quanto esperar após o fim de um passo antes de começar o próximo. 0 = sem espera.",
+      activeMaxSteps: "Passos por sessão ativa",
+      activeMaxStepsHint: "A sessão ativa é arquivada após este número de passos e o agente permanece parado até esta chave ser desligada e ligada de novo. 0 = sem limite.",
+      activeDailyStepBudget: "Passos por dia",
+      activeDailyStepBudgetHint: "Passos que este agente pode executar por dia UTC. 0 = sem limite.",
+      activeMaxCompletionTokens: "Máx. de tokens de conclusão por passo",
+      activeMaxCompletionTokensHint: "Por chamada de modelo, raciocínio incluído. 0 = o padrão do provedor.",
+      activeModel: "Substituição de modelo da sessão ativa",
+      activeModelHint: "Deixar vazio para usar o modelo deste agente. Caso contrário «provider/model_id», ou um id de modelo do provedor deste agente.",
+      activeMission: "Missão",
+      activeMissionHint: "A única mensagem que a sessão ativa recebe. Deixar vazio para a missão padrão do kernel.",
+      activeWarningTitle: "Ativar o modo ativo?",
+      activeWarningBody: "Este agente iniciará uma sessão própria e continuará executando passos — cada um uma execução completa da sua cadeia — até ser desligado, atingir o limite de passos ou esgotar os passos do dia.",
+      activeWarningAdvice: "Ele age com as ferramentas deste agente por própria iniciativa. Um intervalo de 0 executa passos em sequência.",
+      activeWarningConfirm: "Ativar",
       create: 'Criar',
       save: 'Salvar',
       cancel: 'Cancelar'
@@ -90,6 +110,7 @@ export const agents = {
     deleteSuccess: 'Agente "{id}" excluído.',
     errors: {
       loadFailed: 'Falha ao carregar agentes',
-      providerModelRequired: 'Provedor e modelo são obrigatórios.'
+      providerModelRequired: 'Provedor e modelo são obrigatórios.',
+      activeLimits: "Inserir um número inteiro, 0 ou mais (0 = sem limite).",
     }
   } as const;

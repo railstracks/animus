@@ -32,6 +32,7 @@ export const agents = {
         identity: 'Tożsamość',
         model: 'Modelka',
         reasoning: 'Rozumowanie',
+        active: "Tryb aktywny",
         budget: 'Budżet',
         tools: 'Narzędzia'
       },
@@ -81,6 +82,25 @@ export const agents = {
       enableAll: 'Włącz wszystko',
       clearAll: 'Wyczyść wszystko',
       noToolsLoaded: 'Nie załadowano żadnych narzędzi. Uruchom jądro, aby zarejestrować narzędzia.',
+      activeEnabled: "Tryb aktywny",
+      activeEnabledHint: "Własna pętla kroków agenta: wykonuje krok, czeka, wykonuje następny. Nie odbiera wiadomości.",
+      activeIntro: "Po włączeniu agent prowadzi własną sesję i wykonuje ją, nikt do niego nie pisząc, używając narzędzi tego agenta. Ustawić liczby poniżej przed włączeniem — zapisują się razem z agentem.",
+      activeCooldown: "Odstęp między krokami (ms)",
+      activeCooldownHint: "Ile czekać po zakończeniu kroku przed rozpoczęciem następnego. 0 = bez odstępu.",
+      activeMaxSteps: "Kroki na sesję aktywną",
+      activeMaxStepsHint: "Sesja aktywna jest archiwizowana po tej liczbie kroków, a agent pozostaje zatrzymany, dopóki ten przełącznik nie zostanie wyłączony i ponownie włączony. 0 = bez limitu.",
+      activeDailyStepBudget: "Kroki na dzień",
+      activeDailyStepBudgetHint: "Ile kroków ten agent może wykonać w ciągu doby UTC. 0 = bez limitu.",
+      activeMaxCompletionTokens: "Maks. tokenów uzupełnienia na krok",
+      activeMaxCompletionTokensHint: "Na jedno wywołanie modelu, łącznie z rozumowaniem. 0 = wartość domyślna dostawcy.",
+      activeModel: "Nadpisanie modelu dla sesji aktywnej",
+      activeModelHint: "Zostawić puste, aby użyć modelu tego agenta. W przeciwnym razie «provider/model_id» albo identyfikator modelu u dostawcy tego agenta.",
+      activeMission: "Misja",
+      activeMissionHint: "Jedyna wiadomość, którą dostaje sesja aktywna. Zostawić puste dla domyślnej misji jądra.",
+      activeWarningTitle: "Włączyć tryb aktywny?",
+      activeWarningBody: "Ten agent rozpocznie własną sesję i będzie wykonywał kroki — każdy to pełne przejście jego łańcucha — dopóki tego nie wyłączysz, osiągnie limit kroków lub wyczerpie dzienne kroki.",
+      activeWarningAdvice: "Działa narzędziami tego agenta z własnej inicjatywy. Odstęp 0 wykonuje kroki jeden po drugim.",
+      activeWarningConfirm: "Włącz",
       create: 'Utwórz',
       save: 'Zapisz',
       cancel: 'Anuluj'
@@ -90,6 +110,7 @@ export const agents = {
     deleteSuccess: 'Agent „{id}” został usunięty.',
     errors: {
       loadFailed: 'Nie udało się załadować agentów',
-      providerModelRequired: 'Dostawca i model są wymagane.'
+      providerModelRequired: 'Dostawca i model są wymagane.',
+      activeLimits: "Wpisać liczbę całkowitą 0 lub większą (0 = bez limitu).",
     }
   } as const;
