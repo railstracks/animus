@@ -107,7 +107,15 @@ const errorProviders = computed(() =>
 // Helpers
 // ---------------------------------------------------------------------------
 
+// The Active session (#295) is typed "active". That is not the wire's
+// "status": "active", which only says a session is not terminated, of any type.
+function isActiveSession(s: Session): boolean {
+  return s.session_type === 'active';
+}
+
 function sessionLabel(s: Session): string {
+  // An Active session's source is a key built for the store, not a channel.
+  if (isActiveSession(s)) return t('dashboard.recentSessions.activeMode');
   if (s.source === 'ws_chat') return 'Web';
   if (s.source?.startsWith('telegram')) return 'Telegram';
   if (s.source?.startsWith('discord')) return 'Discord';
@@ -272,7 +280,18 @@ onMounted(async () => {
               <div v-for="s in recentSessions" :key="s.id" class="session-row" @click="goToChat">
                 <div class="d-flex align-center justify-space-between">
                   <div class="d-flex align-center ga-2">
-                    <v-chip size="x-small" variant="tonal" color="primary" density="compact">
+                    <v-chip
+                      v-if="isActiveSession(s)"
+                      size="x-small"
+                      variant="flat"
+                      color="secondary"
+                      density="compact"
+                      prepend-icon="mdi-refresh-auto"
+                      :title="t('dashboard.recentSessions.activeModeHint')"
+                    >
+                      {{ sessionLabel(s) }}
+                    </v-chip>
+                    <v-chip v-else size="x-small" variant="tonal" color="primary" density="compact">
                       {{ sessionLabel(s) }}
                     </v-chip>
                     <span class="text-body-2">{{ s.message_count ?? 0 }} {{ t('dashboard.recentSessions.messages') }}</span>

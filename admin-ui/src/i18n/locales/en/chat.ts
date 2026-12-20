@@ -26,7 +26,9 @@ export const chat = {
       messages: 'messages',
       noSessions: 'No sessions found.',
       newSessionHint: 'Compose a message to start a new thread.',
-      searchSessions: 'Search sessions...'
+      searchSessions: 'Search sessions...',
+      activeMode: 'Active mode',
+      activeModeHint: "The agent's own loop of steps. It takes no messages."
     },
     thinking: {
       label: "Thinking"
