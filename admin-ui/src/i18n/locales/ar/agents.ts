@@ -32,6 +32,7 @@ export const agents = {
         identity: 'الهوية',
         model: 'نموذج',
         reasoning: 'المنطق',
+        active: 'الوضع النشط',
         budget: 'الميزانية',
         tools: 'أدوات'
       },
@@ -81,6 +82,25 @@ export const agents = {
       enableAll: 'تمكين الكل',
       clearAll: 'مسح الكل',
       noToolsLoaded: 'لم يتم تحميل أي أدوات. قم بتشغيل النواة لتسجيل الأدوات.',
+      activeEnabled: 'الوضع النشط',
+      activeEnabledHint: 'حلقة الخطوات الخاصة بالوكيل: ينفّذ خطوة، ينتظر، ثم ينفّذ التالية. لا يستقبل رسائل.',
+      activeIntro: 'عند التشغيل، يحتفظ الوكيل بجلسة خاصة به ويشغّلها دون أن يراسله أحد، مستخدمًا أدوات هذا الوكيل. اضبط الأرقام أدناه قبل التشغيل — تُحفظ مع الوكيل.',
+      activeCooldown: 'الفاصل بين الخطوات (مللي ثانية)',
+      activeCooldownHint: 'كم ينتظر بعد انتهاء خطوة قبل بدء التالية. 0 = بلا انتظار.',
+      activeMaxSteps: 'خطوات لكل جلسة نشطة',
+      activeMaxStepsHint: 'تُؤرشف الجلسة النشطة بعد هذا العدد من الخطوات، ويبقى الوكيل متوقفًا حتى يُطفأ هذا المفتاح ثم يُشغّل مجددًا. 0 = بلا حد.',
+      activeDailyStepBudget: 'خطوات في اليوم',
+      activeDailyStepBudgetHint: 'عدد الخطوات التي يمكن لهذا الوكيل تنفيذها في يوم UTC واحد. 0 = بلا حد.',
+      activeMaxCompletionTokens: 'الحد الأقصى لرموز الإكمال لكل خطوة',
+      activeMaxCompletionTokensHint: 'لكل استدعاء نموذج، بما فيها الاستدلال. 0 = افتراضي الموفّر.',
+      activeModel: 'تجاوز نموذج الجلسة النشطة',
+      activeModelHint: 'اتركه فارغًا لاستخدام نموذج هذا الوكيل. وإلا فبصيغة «provider/model_id»، أو معرّف نموذج لدى موفّر هذا الوكيل.',
+      activeMission: 'المهمة',
+      activeMissionHint: 'الرسالة الوحيدة التي تُعطى للجلسة النشطة. اتركه فارغًا للمهمة الافتراضية للنواة.',
+      activeWarningTitle: 'تشغيل الوضع النشط؟',
+      activeWarningBody: 'سيبدأ هذا الوكيل جلسة خاصة به ويواصل تنفيذ الخطوات — كل خطوة تشغيل كامل لسلسلته — حتى تُطفئ هذا المفتاح، أو يبلغ حد الخطوات، أو تنفد خطواته اليومية.',
+      activeWarningAdvice: 'يتصرف بأدوات هذا الوكيل بمبادرته الخاصة. فاصل 0 يشغّل الخطوات متتابعة.',
+      activeWarningConfirm: 'تشغيل',
       create: 'إنشاء',
       save: 'حفظ',
       cancel: 'إلغاء'
@@ -90,6 +110,7 @@ export const agents = {
     deleteSuccess: 'تم حذف الوكيل "{id}".',
     errors: {
       loadFailed: 'فشل تحميل الوكلاء',
-      providerModelRequired: 'مطلوب الموفر والنموذج.'
+      providerModelRequired: 'مطلوب الموفر والنموذج.',
+      activeLimits: 'أدخل رقمًا صحيحًا 0 أو أكبر (0 = بلا حد).'
     }
   } as const;

@@ -32,6 +32,7 @@ export const agents = {
         identity: 'Identity',
         model: 'Model',
         reasoning: 'Reasoning',
+        active: 'Active mode',
         budget: 'Budget',
         tools: 'Tools'
       },
@@ -81,6 +82,25 @@ export const agents = {
       enableAll: 'Enable All',
       clearAll: 'Clear All',
       noToolsLoaded: 'No tools loaded. Start the kernel to register tools.',
+      activeEnabled: 'Active mode',
+      activeEnabledHint: "The agent's own loop of steps: it runs a step, waits, runs the next. It takes no messages.",
+      activeIntro: "When on, the agent keeps a session of its own and runs it without anyone messaging it, using this agent's tools. Set the numbers below before switching on — they are saved with the agent.",
+      activeCooldown: 'Cooldown between steps (ms)',
+      activeCooldownHint: 'How long to wait after a step ends before the next one starts. 0 = no wait.',
+      activeMaxSteps: 'Steps per Active session',
+      activeMaxStepsHint: "The Active session is archived after this many steps and the agent stays stopped until this switch is turned off and on again. 0 = no limit.",
+      activeDailyStepBudget: 'Steps per day',
+      activeDailyStepBudgetHint: 'Steps this agent may run per UTC day. 0 = no limit.',
+      activeMaxCompletionTokens: 'Max completion tokens per step',
+      activeMaxCompletionTokensHint: "Per model call, reasoning included. 0 = the provider's default.",
+      activeModel: 'Model override for the Active session',
+      activeModelHint: "Leave empty to use this agent's model. Otherwise “provider/model_id”, or a model id on this agent's provider.",
+      activeMission: 'Mission',
+      activeMissionHint: "The one message the Active session is given. Leave empty for the kernel's default mission.",
+      activeWarningTitle: 'Turn on Active mode?',
+      activeWarningBody: "This agent starts a session of its own and keeps running steps — each a full run of its chain — until you switch this off, it reaches its step limit, or its daily steps run out.",
+      activeWarningAdvice: "It acts with this agent's tools on its own initiative. A cooldown of 0 runs steps back to back.",
+      activeWarningConfirm: 'Turn on',
       create: 'Create',
       save: 'Save',
       cancel: 'Cancel'
@@ -90,6 +110,7 @@ export const agents = {
     deleteSuccess: 'Agent "{id}" deleted.',
     errors: {
       loadFailed: 'Failed to load agents',
-      providerModelRequired: 'Provider and model are required.'
+      providerModelRequired: 'Provider and model are required.',
+      activeLimits: 'Enter a whole number, 0 or more (0 = no limit).'
     }
   } as const;
