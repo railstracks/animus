@@ -32,6 +32,7 @@ export const agents = {
       identity: 'Identiteit',
       model: 'Model',
       reasoning: 'Redeneren',
+      active: 'Actieve modus',
       budget: 'Budget',
       tools: 'Tools'
     },
@@ -81,6 +82,25 @@ export const agents = {
     enableAll: 'Alles inschakelen',
     clearAll: 'Alles wissen',
     noToolsLoaded: 'Geen tools geladen. Start de kernel om tools te registreren.',
+    activeEnabled: 'Actieve modus',
+    activeEnabledHint: 'De eigen stappenlus van de agent: één stap uitvoeren, wachten, de volgende uitvoeren. Hij ontvangt geen berichten.',
+    activeIntro: 'Aangezet houdt de agent een eigen sessie aan en draait die zonder dat iemand hem een bericht stuurt, met de tools van deze agent. De getallen hieronder instellen vóór het aanzetten — ze worden met de agent opgeslagen.',
+    activeCooldown: 'Wachttijd tussen stappen (ms)',
+    activeCooldownHint: 'Hoe lang gewacht wordt na het einde van een stap voordat de volgende begint. 0 = geen wachttijd.',
+    activeMaxSteps: 'Stappen per actieve sessie',
+    activeMaxStepsHint: 'De actieve sessie wordt na dit aantal stappen gearchiveerd en de agent blijft gestopt totdat deze schakelaar uit en weer aan wordt gezet. 0 = geen limiet.',
+    activeDailyStepBudget: 'Stappen per dag',
+    activeDailyStepBudgetHint: 'Stappen die deze agent per UTC-dag mag uitvoeren. 0 = geen limiet.',
+    activeMaxCompletionTokens: 'Max. voltooiingstokens per stap',
+    activeMaxCompletionTokensHint: 'Per modelaanroep, redenering inbegrepen. 0 = de standaardwaarde van de provider.',
+    activeModel: 'Modeloverride voor de actieve sessie',
+    activeModelHint: 'Leeg laten voor het model van deze agent. Anders „provider/model_id“, of een model-id bij de provider van deze agent.',
+    activeMission: 'Missie',
+    activeMissionHint: 'Het ene bericht dat de actieve sessie krijgt. Leeg laten voor de standaardmissie van de kernel.',
+    activeWarningTitle: 'Actieve modus aanzetten?',
+    activeWarningBody: 'Deze agent start een eigen sessie en blijft stappen uitvoeren — elke stap een volledige run van zijn keten — tot deze uit wordt gezet, de staplimiet wordt bereikt of de dagelijkse stappen op zijn.',
+    activeWarningAdvice: 'Hij handelt met de tools van deze agent op eigen initiatief. Een wachttijd van 0 voert stappen direct achter elkaar uit.',
+    activeWarningConfirm: 'Aanzetten',
     create: 'Aanmaken',
     save: 'Opslaan',
     cancel: 'Annuleren'
@@ -90,6 +110,7 @@ export const agents = {
   deleteSuccess: 'Agent "{id}" verwijderd.',
   errors: {
     loadFailed: 'Laden van agenten mislukt',
-    providerModelRequired: 'Provider en model zijn verplicht.'
+    providerModelRequired: 'Provider en model zijn verplicht.',
+    activeLimits: 'Een geheel getal invullen, 0 of hoger (0 = geen limiet).'
   }
 } as const;

@@ -32,6 +32,7 @@ export const agents = {
         identity: 'Shaida',
         model: 'Samfura',
         reasoning: 'Hankali',
+        active: "Yanayin aiki",
         budget: 'Kasafin kudi',
         tools: 'Kayan aiki'
       },
@@ -81,6 +82,25 @@ export const agents = {
       enableAll: 'Kunna Duk',
       clearAll: 'Share Duk',
       noToolsLoaded: 'Babu kayan aikin da aka ɗora. Fara kernel don yin rijistar kayan aikin.',
+      activeEnabled: "Yanayin aiki",
+      activeEnabledHint: "Da'irar matakan wakilin kanta: yana gudar da mataki guda, yana jira, sannan yana gudar da na gaba. Bai karɓi saƙonni ba.",
+      activeIntro: "Idan an kunna, wakilin yana riƙe zaman nasa kuma yana gudar da shi ba tare da mai saƙo ba, da kayan aikin wannan wakilin. Saita lambobi a ƙasa kafin kunna — ana adana su tare da wakilin.",
+      activeCooldown: "Jinkiri tsakanin mataka (ms)",
+      activeCooldownHint: "Nawa a jira bayan mataki ya ƙare kafin na gaba ya fara. 0 = babu jinkiri.",
+      activeMaxSteps: "Matakan kowane zaman aiki",
+      activeMaxStepsHint: "Zaman aiki ana adana shi a ɓoye bayan wannan adadin mataka, kuma wakilin ya tsaya cik har da an kashe wannan maɓallin aka sake kunna shi. 0 = babu iyaka.",
+      activeDailyStepBudget: "Mataka a rana",
+      activeDailyStepBudgetHint: "Yawan matakan da wannan wakilin zai iya gudanarwa a rana UTC ɗaya. 0 = babu iyaka.",
+      activeMaxCompletionTokens: "Mafi girman alamun kammalawa kowace mataki",
+      activeMaxCompletionTokensHint: "Kowace kiran samfurin, tare da tunani. 0 = tsohon mai ba da.",
+      activeModel: "Maye gurbin samfurin zaman aiki",
+      activeModelHint: "Bar komai don amfani da samfurin wannan wakilin. In ba haka ba «provider/model_id», ko ID ɗin samfuri a wurin mai ba da wannan wakilin.",
+      activeMission: "Aiki",
+      activeMissionHint: "Saƙo ɗaya tilo da zaman aiki ke karɓa. Bar komai don manufar tsohuwar kernel ɗin.",
+      activeWarningTitle: "Kunna yanayin aiki?",
+      activeWarningBody: "Wannan wakilin zai fara zaman nasa kuma zai ci gaba da gudanar da matakan — kowace mataki cikakken gudu ne na sarƙarsa — har sai ka kashe shi, ya kai iyakar mataka, ko ya ƙare matakan yau.",
+      activeWarningAdvice: "Yana aiki da kayan aikin wannan wakilin bisa shaʼawarsa. Jinkiri na 0 yana gudar da mataka kai tsaye.",
+      activeWarningConfirm: "Kunna",
       create: 'Ƙirƙiri',
       save: 'Ajiye',
       cancel: 'Soke'
@@ -90,6 +110,7 @@ export const agents = {
     deleteSuccess: 'Wakilin "{id}" an goge.',
     errors: {
       loadFailed: 'An kasa loda wakilai',
-      providerModelRequired: 'Ana buƙatar mai bayarwa da samfuri.'
+      providerModelRequired: 'Ana buƙatar mai bayarwa da samfuri.',
+      activeLimits: "Shigar da lamba gabaɗaya, 0 ko fiye (0 = babu iyaka).",
     }
   } as const;
