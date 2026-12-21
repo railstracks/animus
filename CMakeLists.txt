@@ -398,6 +398,8 @@ add_library(animus_kernel
   src/kernel/tools/NodeTool.cpp
   src/kernel/NodeManager.cpp
   src/kernel/NodeDaemon.cpp
+  src/kernel/CortexManager.cpp
+  src/kernel/tools/CortexTool.cpp
   src/kernel/EmbeddingService.cpp
   src/kernel/memory/MemorySearch.cpp
   src/kernel/ontology/OntologyStore.cpp
@@ -1191,6 +1193,19 @@ if(ANIMUS_BUILD_TESTS)
       RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
     )
     add_test(NAME NodeManagerBindingTests COMMAND animus_node_manager_binding_tests)
+
+    add_executable(animus_cortex_tests
+      tests/CortexTests.cpp
+    )
+    target_link_libraries(animus_cortex_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_cortex_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_cortex_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME CortexTests COMMAND animus_cortex_tests)
 
     add_executable(animus_datastore_concurrency_tests
       tests/DataStoreConcurrencyTests.cpp

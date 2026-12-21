@@ -11,6 +11,9 @@
 //                    "timestamp": N, "nonce": "...", "hmac": "sha256=<hex>"}
 //   Node → Server: {"type": "tool_result", "call_id": "...", "success": true, "output": "...", "error": "..."}
 //   Node → Server: {"type": "heartbeat"}
+//   Node → Server: {"type": "cortex_reading", "device": "...", "seq": N, "timestamp": N,
+//                    "values": {<observable>: <number>, ...}}   (#394 cortex stub; devices
+//                   are declared in the register frame's optional "devices" array)
 // ============================================================================
 
 #include "animus_kernel/CryptoUtils.h"
@@ -122,6 +125,17 @@ public:
             HandleRegister(wsConnPtr, payload);
         } else if (msgType == "tool_result") {
             HandleToolResult(wsConnPtr, payload);
+        } else if (msgType == "cortex_reading") {
+            // #394: the one new node→server frame — a cortex reading.
+            auto ctx = wsConnPtr->getContext<NodeContext>();
+            if (!ctx || ctx->nodeName.empty()) {
+                std::cerr << "[node-ws] cortex_reading before register: dropped\n";
+            } else if (server->m_cortexManager) {
+                server->m_nodeManager->UpdateNodeLastSeen(ctx->nodeName);
+                server->m_cortexManager->RecordReading(ctx->nodeName, payload);
+            } else {
+                std::cerr << "[node-ws] cortex_reading: no cortex manager, dropped\n";
+            }
         } else if (msgType == "heartbeat") {
             // Update last seen timestamp on the server side
             auto ctx = wsConnPtr->getContext<NodeContext>();
@@ -145,6 +159,10 @@ public:
         AdminServer* server = g_activeAdminServer.load();
         if (server && server->m_nodeManager && !ctx->nodeName.empty()) {
             server->m_nodeManager->RemoveNode(ctx->nodeName);
+            if (server->m_cortexManager) {
+                // #394: a gone node leaves its devices stale-by-disconnect.
+                server->m_cortexManager->MarkNodeDisconnected(ctx->nodeName);
+            }
         }
 
         // Fail any pending tool calls
@@ -273,6 +291,12 @@ private:
 
         server->m_nodeManager->RegisterNode(ctx->nodeName, info, execFn);
         ctx->authenticated = true;
+
+        // #394: the register frame may declare cortex devices — an optional
+        // "devices" array, no new frame type for declarations.
+        if (server->m_cortexManager && payload.isMember("devices")) {
+            server->m_cortexManager->DeclareDevices(ctx->nodeName, payload["devices"]);
+        }
 
         // Send acknowledgment
         Json::Value ack(Json::objectValue);

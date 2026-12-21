@@ -269,7 +269,10 @@ ToolResult NodeManager::ExecuteOnNode(const std::string& nodeName, const ToolCal
 
 bool NodeManager::IsNodeAllowedForAgent(const std::string& nodeName, const std::string& agentId) const {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_nodes.count(nodeName) == 0) return false;
+    // Permission only, deliberately decoupled from node liveness (#394): a
+    // disconnected node is removed from m_nodes (RemoveNode), but its cortex
+    // devices must stay visible (reading stale) to permitted agents.
+    // Execution paths fail on their own for disconnected nodes.
 
     // If no AgentStore wired, allow all (legacy behavior)
     if (!m_agentStore) return true;

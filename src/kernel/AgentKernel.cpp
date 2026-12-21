@@ -27,6 +27,7 @@
 #include "animus_kernel/EmbeddingService.h"
 #include "animus_kernel/memory/EmbeddingSweep.h"
 #include "animus_kernel/NodeManager.h"
+#include "animus_kernel/CortexManager.h"
 #include "animus_kernel/MemorySearch.h"
 #include "animus_kernel/MemoryStore.h"
 #include "animus_kernel/OntologyStore.h"
@@ -64,6 +65,7 @@
 #include <filesystem>
 #include <fstream>
 #include "animus_kernel/tools/NodeTool.h"
+#include "animus_kernel/tools/CortexTool.h"
 #include "animus_kernel/tools/ShellExecTool.h"
 #include "animus_kernel/tools/WebFetchTool.h"
 #include "animus_kernel/tools/StoredLinksTool.h"
@@ -220,6 +222,7 @@ AgentKernel::~AgentKernel() {
     delete m_ontologyStore; m_ontologyStore = nullptr;
     delete m_embeddingService; m_embeddingService = nullptr;
     delete m_nodeManager; m_nodeManager = nullptr;
+    delete m_cortexManager; m_cortexManager = nullptr;
     delete m_providerRegistry;
     m_providerRegistry = nullptr;
     delete m_adminServer;
@@ -427,6 +430,9 @@ bool AgentKernel::Start(const KernelConfig& config, std::string* error) {
         m_nodeManager = new NodeManager(m_dataStore);
         m_chainRunner->SetNodeManager(m_nodeManager);
 
+        // --- Cortex registry (#394 kernel seam) ---
+        m_cortexManager = new CortexManager();
+
         // --- Agent store (SQLite-backed, after MemoryStore so observations table exists) ---
         m_agentStore = new AgentStore(m_dataStore);
 
@@ -442,6 +448,7 @@ bool AgentKernel::Start(const KernelConfig& config, std::string* error) {
         m_adminServer->SetDataDir(m_config.dataDir);
         m_adminServer->SetDataStore(m_dataStore);
         m_adminServer->SetNodeManager(m_nodeManager);
+        m_adminServer->SetCortexManager(m_cortexManager);
         m_adminServer->SetSearchConfig(&m_config.search);
         m_adminServer->SetHttpClient(&m_httpClient);
 
@@ -773,6 +780,9 @@ bool AgentKernel::Start(const KernelConfig& config, std::string* error) {
 
         // --- Node discovery tool ---
         m_tools.Register(std::make_unique<NodeTool>(m_nodeManager));
+
+        // --- Cortex device query tool (#394) ---
+        m_tools.Register(std::make_unique<CortexTool>(m_cortexManager, m_nodeManager));
 
         // --- Gallivanting Store + Tool (threads + sessions) ---
         m_gallivantingStore = new GallivantingStore(m_dataStore);
