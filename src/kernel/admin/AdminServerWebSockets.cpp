@@ -1,6 +1,7 @@
 #include "animus_kernel/AdminServer.h"
 #include "animus_kernel/AgentStore.h"
 #include "animus_kernel/ChainRunner.h"
+#include "animus_kernel/CortexManager.h"
 #include "animus_kernel/ProviderThrottle.h"
 #include "animus_kernel/SessionManager.h"
 #include "kernel/admin/internal/AdminServerInternals.h"

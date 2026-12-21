@@ -41,6 +41,7 @@ class PeerSyncService;
 class Scheduler;
 class ConsolidationPipeline;
 class NodeManager;
+class CortexManager;
 
 namespace module { class ModuleManager; }
 namespace memory {
@@ -209,6 +210,7 @@ private:
     ontology::OntologyStore* m_ontologyStore{nullptr}; // semantic ontology memory
     EmbeddingService* m_embeddingService{nullptr};   // in-process embedding model
     NodeManager* m_nodeManager{nullptr};             // external node manager
+    CortexManager* m_cortexManager{nullptr};         // cortex device registry (#394)
     DiaryStore* m_diaryStore{nullptr};           // per-agent diary store
     GallivantingStore* m_gallivantingStore{nullptr}; // gallivanting thread/session store
     SessionNotesStore* m_sessionNotesStore{nullptr}; // per-session persistent notes
