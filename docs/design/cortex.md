@@ -1,6 +1,7 @@
 # Design: Cortex — Unifying Device & Connection Layer
 
 **Status:** Draft for v0.5 · Direction agreed 2026-11-05 · Pending owner red-line
+  I2C stub slice added 2026-12-21: #394 (v0.5.1)
 **Depends on:** [Interjection & Device Events](interjection-and-events.md) (hook delivery lane)
 **Related:** [Voice](voice.md) (first streaming consumer) · #46 (participants card — "what is present")
 
@@ -144,16 +145,22 @@ Day-one rules, not later hardening:
 
 ## Connection mechanisms (decided 2026-11-06: sidecar drivers)
 
-- **Drivers live in sidecar processes** talking to the cortex over a local
-  socket — chosen for modularity. Driver crashes are contained away from the
-  kernel, drivers are language-free, and per-subsystem sidecars fit the ARM
-  deployment story. The local-socket protocol is therefore a first-class
-  interface to spec — and should be the **same channel-message protocol** the
-  cortex speaks into sessions (one protocol end to end).
+- **Drivers live in sidecar processes** talking to the cortex over a socket
+  the kernel can open or accept, local or not — chosen for modularity. Driver
+  crashes are contained away from the kernel, drivers are language-free, and
+  per-subsystem sidecars fit the ARM deployment story. That socket protocol
+  is therefore a first-class interface to spec — and should be the **same
+  channel-message protocol** the cortex speaks into sessions (one protocol
+  end to end). *(Widened
+  2026-12-19 with #394: the decision of 2026-11-06 said "a local socket"; a
+  driver on a board that cannot take inbound connections dials out, so the
+  socket may be remote.)*
 - Host OS devices via USB — enumerated through the host, capability-recorded at
   registration.
 - GPIO/I2C outbound — feasibility to be evaluated on the components on hand
-  (library choice, permissions). No commitment yet.
+  (library choice, permissions). No commitment yet. *(Update 2026-12-19: I2C
+  moved into its own slice, #394 — see "I2C stub slice" below. GPIO stays
+  here.)*
 
 ## Context-card integration
 
@@ -186,8 +193,63 @@ The stub implements exactly two archetypes end to end:
    interject, command a state change, read it back.
 
 Not in the stub: the other device classes, FANN training pipeline (design
-only), GPIO/I2C, Nextcloud (sequenced via #162/#69 behind the webchat voice
+only), GPIO/I2C (I2C has its own follow-on slice, #394 in v0.5.1 — see
+"I2C stub slice"), Nextcloud (sequenced via #162/#69 behind the webchat voice
 loop).
+
+## I2C stub slice (#394, v0.5.1)
+
+A follow-on slice after the 0.5 wrap-up, scoped by the owner on 2026-12-19
+in #394 (Cortex I2C stub: sensor driver + kernel seam).
+
+- **I2C only** — no GPIO test devices are on hand; I2C hubs and sensors are.
+  GPIO stays where the 0.5 stub left it.
+- **Sensor-only.** With no actuator on the bus, the actuator safety rules
+  above have nothing to bite on yet and stay design. The one property the
+  slice takes from them is honest staleness: a disconnected or silent sensor
+  reads as **stale, never as current** — consistent with hot-plug, a vanished
+  device fails loudly at the next invocation.
+- **Driver (board side):** a small native process that polls an I2C sensor and
+  streams values to an Animus instance. The board sits on a home LAN behind
+  NAT, so **the driver dials out**. It speaks the protocol directly, so no
+  ARM build of Animus is needed.
+- **Kernel seam (instance side):** receive the stream and surface values to
+  the session and tool layer — the minimal cortex surface, with **no
+  sensor-specific logic in the kernel**.
+- **Tool surface:** the one `cortex` tool the decisions below lean to,
+  starting with `list` (devices, their capability records, connected state
+  and `last_seen`) and `read` (latest values).
+- **The wire reuses the node endpoint** (decided 2026-12-21). The existing
+  node WebSocket path, token and reconnect semantics carry the stream, with
+  one new node→server frame for a reading and a kernel-side registry behind
+  it: auth, token administration, per-agent gating, disconnect detection and
+  `last_seen` already exist there. An endpoint of its own is the cleaner
+  surface and was deferred for speed; the cost is that the node protocol no
+  longer means "remote tool execution" only. This is in line with the first
+  cortex sketch ([ticket 082](../../tickets/082-cortex-peripheral-layer.md)),
+  which exposed bodies "as capabilities through the Animus node system".
+- **Not in this slice:** threshold hooks over these observables (sequenced
+  with the digest bridge, #295), and any actuator path.
+
+### Rig
+
+- **Board:** a spare Raspberry Pi 3 Model B (1 GB) — not the Pi console,
+  which stays untouched. Raspberry Pi OS Lite, 64-bit, so the driver is a
+  plain aarch64 binary.
+- **Bus:** I2C bus 1, Linux `/dev/i2c-1` via the `i2c` group, opened by the
+  board-side driver; the kernel never opens the bus. A GrovePi+ hat sits on
+  the GPIO header; its ATmega328 is one more device on the bus (`0x04`) that
+  is never addressed.
+- **First sensor:** an I2C accelerometer + compass (LSM303D at `0x1e`) — it
+  streams from power-on, on a bench, at night. The GPS module follows
+  second: it needs sky view for a fix and is a deliberately different-shaped
+  stream for the seam.
+- **A bus scan is not a sensor list** — it lists board electronics as well as
+  sensors. The driver's configured address is the sensor.
+
+**Acceptance:** one sensor's values stream end-to-end from the board into a
+test instance and the seam surfaces them to the agent; no change to the
+existing Pi console.
 
 ## Non-goals (for 0.5)
 
@@ -198,7 +260,7 @@ loop).
 
 ## Decisions (owner red-line, 2026-11-06)
 
-- **Driver hosting: sidecars** — modularity; the local-socket protocol becomes
+- **Driver hosting: sidecars** — modularity; the socket protocol becomes
   first-class, unified with the channel-message protocol into sessions.
 - **Capability records: reconfigurable**, environment-dependent; the instance
   actively curates its cortex stack.
@@ -209,9 +271,24 @@ loop).
 - **Tool surface: one cortex tool with subcommands** (api-package style),
   leaning decided — validate with model-reliability tests before committing.
 
+**Amended 2026-12-19 (#394):** the driver-hosting socket is one the kernel
+  can open or accept, local or not — the driver dials out from a board behind
+  NAT.
+
+**Added 2026-12-21 (#394):** the I2C stub's wire reuses the node endpoint
+  (see "I2C stub slice").
+
 ## Open questions (remaining)
 
-- GPIO/I2C library and permissions — evaluate on the components on hand
+- GPIO library and permissions — evaluate on the components on hand; I2C on
+  the #394 rig is Linux `/dev/i2c-1` via the `i2c` group, opened by the
+  board-side driver
+- Where sensor calibration lives — board side or nowhere; the kernel carries
+  no sensor logic (#394)
+- Driver-protocol convergence — the 2026-11-06 intent is one protocol end to
+  end (driver socket = channel-message protocol); #394's wire rides the node
+  WebSocket frames instead. Converge, or keep two, when an endpoint of its
+  own is reconsidered
 - Capability record schema — now shaped by the reconfiguration requirement:
   what is fixed at registration vs. curatable afterward
 - FANN training harness — experimental; mine the Midas/Steadyfort FANN work
