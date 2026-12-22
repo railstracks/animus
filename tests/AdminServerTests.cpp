@@ -2730,6 +2730,80 @@ int TestAdminServerAndAgentApi() {
     }
 #endif
 
+    // ===================================================================
+    // The admin GET masks every key the config-update rule names
+    // (channel_detail::IsMaskedChannelSecret). The GET used to keep a
+    // second, hand-copied list and had drifted: client_secret and
+    // refresh_token were read as "unchanged" when a PATCH sent them back
+    // masked, yet the GET returned them in clear. Non-secret keys stay in
+    // clear.
+    // ===================================================================
+    {
+        struct HttpResult {
+            bool sent;
+            int code;
+            std::string body;
+        };
+        const auto request = [&](const std::string& method, const std::string& path,
+                                 const std::string& jsonBody) {
+            HttpResult r;
+            r.code = 0;
+            r.sent = HttpRequest(config.admin.host, config.admin.port, method, path,
+                                 jsonBody, &r.code, &r.body);
+            return r;
+        };
+        const auto has = [](const HttpResult& r, const std::string& needle) {
+            return r.body.find(needle) != std::string::npos;
+        };
+        int failCode = 0;
+        std::string failMsg;
+        const auto check = [&](bool ok, int code, const std::string& what) {
+            if (!ok && failCode == 0) {
+                failCode = code;
+                failMsg = what;
+            }
+            return ok;
+        };
+        const std::string path = "/api/v1/channels/maskset";
+        const std::string create =
+            R"({"name":"maskset","type":"telegram","enabled":false,"config":{"bot_token":"test-only-bot-token","client_secret":"test-only-client-secret","refresh_token":"test-only-refresh-token","allowed_chats":"12345"}})";
+
+        HttpResult r = request("POST", "/api/v1/channels", create);
+        bool ok = check(r.sent, 3620, "the create request did not complete");
+        ok = ok && check(r.code == 201, 3621,
+                         "create returned " + std::to_string(r.code) + ": " + r.body);
+        r = request("GET", path, "");
+        ok = ok && check(r.sent && r.code == 200, 3622,
+                         "GET returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(has(r, "\"client_secret\":\"***\""), 3623,
+                         "client_secret is not masked: " + r.body);
+        ok = ok && check(has(r, "\"refresh_token\":\"***\""), 3624,
+                         "refresh_token is not masked: " + r.body);
+        ok = ok && check(has(r, "\"bot_token\":\"***\""), 3625,
+                         "bot_token is no longer masked: " + r.body);
+        ok = ok && check(has(r, "\"allowed_chats\":\"12345\""), 3626,
+                         "a non-secret key must stay in clear: " + r.body);
+        ok = ok && check(!has(r, "test-only-client-secret"), 3627,
+                         "the client secret is in the response in clear: " + r.body);
+        ok = ok && check(!has(r, "test-only-refresh-token"), 3628,
+                         "the refresh token is in the response in clear: " + r.body);
+
+        // The list route builds each item the same way.
+        r = request("GET", "/api/v1/channels", "");
+        ok = ok && check(r.sent && r.code == 200, 3629,
+                         "list returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(!has(r, "test-only-client-secret"), 3630,
+                         "the list returns the client secret in clear: " + r.body);
+        ok = ok && check(has(r, "\"client_secret\":\"***\"") && has(r, "\"refresh_token\":\"***\""),
+                         3631, "the list does not show both keys masked: " + r.body);
+
+        request("DELETE", path, "");
+        if (!ok) {
+            kernel.Stop();
+            return Fail(failCode, "admin GET masks every secret the update rule names: " + failMsg);
+        }
+    }
+
     kernel.Stop();
 
     if (!std::filesystem::exists(cfgPath)) {
