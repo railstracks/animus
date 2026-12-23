@@ -2730,6 +2730,138 @@ int TestAdminServerAndAgentApi() {
     }
 #endif
 
+    // ===================================================================
+    // The admin GET masks every key the config-update rule names
+    // (channel_detail::IsMaskedChannelSecret). The GET used to keep a
+    // second, hand-copied list and had drifted: client_secret and
+    // refresh_token were read as "unchanged" when a PATCH sent them back
+    // masked, yet the GET returned them in clear. Non-secret keys stay in
+    // clear.
+    // ===================================================================
+    {
+        struct HttpResult {
+            bool sent;
+            int code;
+            std::string body;
+        };
+        const auto request = [&](const std::string& method, const std::string& path,
+                                 const std::string& jsonBody) {
+            HttpResult r;
+            r.code = 0;
+            r.sent = HttpRequest(config.admin.host, config.admin.port, method, path,
+                                 jsonBody, &r.code, &r.body);
+            return r;
+        };
+        const auto has = [](const HttpResult& r, const std::string& needle) {
+            return r.body.find(needle) != std::string::npos;
+        };
+        int failCode = 0;
+        std::string failMsg;
+        const auto check = [&](bool ok, int code, const std::string& what) {
+            if (!ok && failCode == 0) {
+                failCode = code;
+                failMsg = what;
+            }
+            return ok;
+        };
+        const std::string path = "/api/v1/channels/maskset";
+        const std::string create =
+            R"({"name":"maskset","type":"telegram","enabled":false,"config":{"bot_token":"test-only-bot-token","client_secret":"test-only-client-secret","refresh_token":"test-only-refresh-token","allowed_chats":"12345"}})";
+
+        HttpResult r = request("POST", "/api/v1/channels", create);
+        bool ok = check(r.sent, 3620, "the create request did not complete");
+        ok = ok && check(r.code == 201, 3621,
+                         "create returned " + std::to_string(r.code) + ": " + r.body);
+        r = request("GET", path, "");
+        ok = ok && check(r.sent && r.code == 200, 3622,
+                         "GET returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(has(r, "\"client_secret\":\"***\""), 3623,
+                         "client_secret is not masked: " + r.body);
+        ok = ok && check(has(r, "\"refresh_token\":\"***\""), 3624,
+                         "refresh_token is not masked: " + r.body);
+        ok = ok && check(has(r, "\"bot_token\":\"***\""), 3625,
+                         "bot_token is no longer masked: " + r.body);
+        ok = ok && check(has(r, "\"allowed_chats\":\"12345\""), 3626,
+                         "a non-secret key must stay in clear: " + r.body);
+        ok = ok && check(!has(r, "test-only-client-secret"), 3627,
+                         "the client secret is in the response in clear: " + r.body);
+        ok = ok && check(!has(r, "test-only-refresh-token"), 3628,
+                         "the refresh token is in the response in clear: " + r.body);
+
+        // The list route builds each item the same way.
+        r = request("GET", "/api/v1/channels", "");
+        ok = ok && check(r.sent && r.code == 200, 3629,
+                         "list returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(!has(r, "test-only-client-secret"), 3630,
+                         "the list returns the client secret in clear: " + r.body);
+        ok = ok && check(has(r, "\"client_secret\":\"***\"") && has(r, "\"refresh_token\":\"***\""),
+                         3631, "the list does not show both keys masked: " + r.body);
+
+        // Three more keys the credential scrub vaults and the load-time
+        // merge-back returns to this config in clear, each on a channel of
+        // its own type: app_token (the Slack app-level token) and the Bluesky
+        // session tokens access_jwt and refresh_jwt.
+        const std::string slackPath = "/api/v1/channels/maskslack";
+        const std::string bskyPath = "/api/v1/channels/maskbsky";
+        r = request("POST", "/api/v1/channels",
+                    R"({"name":"maskslack","type":"slack","enabled":false,)"
+                    R"("config":{"app_token":"test-only-app-token",)"
+                    R"("bot_user_id":"U0TESTUSER"}})");
+        ok = ok && check(r.sent, 3632, "the Slack create request did not complete");
+        ok = ok && check(r.code == 201, 3633,
+                         "create returned " + std::to_string(r.code) + ": " + r.body);
+        r = request("GET", slackPath, "");
+        ok = ok && check(r.sent && r.code == 200, 3634,
+                         "GET returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(has(r, "\"app_token\":\"***\""), 3635,
+                         "app_token is not masked: " + r.body);
+        ok = ok && check(!has(r, "test-only-app-token"), 3636,
+                         "the app token is in the response in clear: " + r.body);
+        ok = ok && check(has(r, "\"bot_user_id\":\"U0TESTUSER\""), 3637,
+                         "a non-secret key must stay in clear: " + r.body);
+
+        r = request("POST", "/api/v1/channels",
+                    R"({"name":"maskbsky","type":"bluesky","enabled":false,)"
+                    R"("config":{"handle":"test.invalid","app_password":"test-only-app-password",)"
+                    R"("access_jwt":"test-only-access-jwt","refresh_jwt":"test-only-refresh-jwt"}})");
+        ok = ok && check(r.sent, 3638, "the Bluesky create request did not complete");
+        ok = ok && check(r.code == 201, 3639,
+                         "create returned " + std::to_string(r.code) + ": " + r.body);
+        r = request("GET", bskyPath, "");
+        ok = ok && check(r.sent && r.code == 200, 3640,
+                         "GET returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(has(r, "\"access_jwt\":\"***\""), 3641,
+                         "access_jwt is not masked: " + r.body);
+        ok = ok && check(has(r, "\"refresh_jwt\":\"***\""), 3642,
+                         "refresh_jwt is not masked: " + r.body);
+        ok = ok && check(has(r, "\"app_password\":\"***\""), 3643,
+                         "app_password is no longer masked: " + r.body);
+        ok = ok && check(has(r, "\"handle\":\"test.invalid\""), 3644,
+                         "the handle must stay in clear: " + r.body);
+        ok = ok && check(!has(r, "test-only-access-jwt") && !has(r, "test-only-refresh-jwt")
+                             && !has(r, "test-only-app-password"),
+                         3645, "a Bluesky secret is in the response in clear: " + r.body);
+
+        // The list route shows all three the same way.
+        r = request("GET", "/api/v1/channels", "");
+        ok = ok && check(r.sent && r.code == 200, 3646,
+                         "list returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(has(r, "\"app_token\":\"***\"") && has(r, "\"access_jwt\":\"***\"")
+                             && has(r, "\"refresh_jwt\":\"***\""),
+                         3647, "the list does not show all three keys masked: " + r.body);
+        ok = ok && check(!has(r, "test-only-app-token") && !has(r, "test-only-access-jwt")
+                             && !has(r, "test-only-refresh-jwt"),
+                         3648, "the list returns one of the three in clear: " + r.body);
+
+        request("DELETE", slackPath, "");
+        request("DELETE", bskyPath, "");
+        request("DELETE", path, "");
+        if (!ok) {
+            kernel.Stop();
+            return Fail(failCode, "admin GET masks every secret the update rule names: " + failMsg);
+        }
+    }
+
     kernel.Stop();
 
     if (!std::filesystem::exists(cfgPath)) {

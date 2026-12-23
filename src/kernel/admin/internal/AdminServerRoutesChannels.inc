@@ -22,16 +22,20 @@
             item["connected"] = connected;
             item["last_event_unix_ms"] = Json::UInt64(state.lastEventUnixMs);
 
-            // Config — mask sensitive fields
+            // Config — mask sensitive fields. The GET and the config update
+            // share one list (channel_detail::IsMaskedChannelSecret): every
+            // key an update reads as "unchanged" when it comes back blank or
+            // as "***" is masked here. A second, hand-copied list is how
+            // client_secret and refresh_token were returned in clear.
             Json::Value config = state.config;
-            if (config.isMember("access_token") && !config["access_token"].asString().empty()) config["access_token"] = "***";
-            if (config.isMember("app_password") && !config["app_password"].asString().empty()) config["app_password"] = "***";
-            if (config.isMember("server_password") && !config["server_password"].asString().empty()) config["server_password"] = "***";
-            if (config.isMember("api_key") && !config["api_key"].asString().empty()) config["api_key"] = "***";
-            if (config.isMember("bot_token") && !config["bot_token"].asString().empty()) config["bot_token"] = "***";
-            // #361: the calls lane's relay secrets
-            if (config.isMember("turn_password") && !config["turn_password"].asString().empty()) config["turn_password"] = "***";
-            if (config.isMember("internal_secret") && !config["internal_secret"].asString().empty()) config["internal_secret"] = "***";
+            if (config.isObject()) {
+                for (const auto& key : config.getMemberNames()) {
+                    if (channel_detail::IsMaskedChannelSecret(key) && config[key].isString()
+                        && !config[key].asString().empty()) {
+                        config[key] = "***";
+                    }
+                }
+            }
             item["config"] = config;
 
             // Identity display

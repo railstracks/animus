@@ -789,6 +789,37 @@ void TestMergeChannelConfigUpdate() {
                "(o) #361: a new TURN password replaces the stored one");
     }
 
+    // app_token (the Slack app-level token) and the Bluesky session tokens
+    // access_jwt and refresh_jwt. The credential scrub vaults all three and
+    // the load-time merge-back returns them to the channel config in clear,
+    // so the admin GET has to mask them, and an echoed mask has to mean
+    // "unchanged" here as it does for every other secret.
+    Assert(IsMaskedChannelSecret("app_token") && IsMaskedChannelSecret("access_jwt")
+               && IsMaskedChannelSecret("refresh_jwt"),
+           "(w) app_token and both Bluesky session tokens are masked-channel secrets");
+    Assert(!IsMaskedChannelSecret("bot_user_id") && !IsMaskedChannelSecret("handle"),
+           "(x) the identifiers these adapters read beside them are not secrets");
+    {
+        const Json::Value sessions = Obj({
+            {"handle", "test.invalid"},
+            {"app_token", "stored-app-token"},
+            {"access_jwt", "stored-access-jwt"},
+            {"refresh_jwt", "stored-refresh-jwt"},
+        });
+        Assert(MergeChannelConfigUpdate(sessions, Obj({{"app_token", "***"}}))["app_token"]
+                   .asString() == "stored-app-token",
+               "(y) an echoed mask keeps the stored app token");
+        Assert(MergeChannelConfigUpdate(sessions, Obj({{"access_jwt", "***"}}))["access_jwt"]
+                   .asString() == "stored-access-jwt",
+               "(z) an echoed mask keeps the stored access JWT");
+        Assert(MergeChannelConfigUpdate(sessions, Obj({{"refresh_jwt", ""}}))["refresh_jwt"]
+                   .asString() == "stored-refresh-jwt",
+               "(aa) a blank refresh JWT keeps the stored one");
+        Assert(MergeChannelConfigUpdate(sessions, Obj({{"access_jwt", "new-access-jwt"}}))
+                   ["access_jwt"].asString() == "new-access-jwt",
+               "(bb) a new access JWT replaces the stored one");
+    }
+
     // The blank secret a form sends for a channel that never had one stays
     // blank, as the route did before #367.
     const Json::Value bare = Obj({{"server_url", "https://cloud.example.test"}});

@@ -51,7 +51,12 @@ inline bool IsMaskedChannelSecret(const std::string& key) {
         "access_token", "app_password", "server_password", "client_secret",
         "refresh_token", "api_key", "bot_token",
         // Calls relay secrets (#361)
-        "turn_password", "internal_secret"};
+        "turn_password", "internal_secret",
+        // Slack app-level token, and the Bluesky session tokens the adapter
+        // writes back after every login. The credential scrub vaults all
+        // three and the load-time merge-back returns them to the in-memory
+        // config in clear.
+        "app_token", "access_jwt", "refresh_jwt"};
     return kMaskedSecrets.count(key) != 0;
 }
 
