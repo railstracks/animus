@@ -2797,6 +2797,64 @@ int TestAdminServerAndAgentApi() {
         ok = ok && check(has(r, "\"client_secret\":\"***\"") && has(r, "\"refresh_token\":\"***\""),
                          3631, "the list does not show both keys masked: " + r.body);
 
+        // Three more keys the credential scrub vaults and the load-time
+        // merge-back returns to this config in clear, each on a channel of
+        // its own type: app_token (the Slack app-level token) and the Bluesky
+        // session tokens access_jwt and refresh_jwt.
+        const std::string slackPath = "/api/v1/channels/maskslack";
+        const std::string bskyPath = "/api/v1/channels/maskbsky";
+        r = request("POST", "/api/v1/channels",
+                    R"({"name":"maskslack","type":"slack","enabled":false,)"
+                    R"("config":{"app_token":"test-only-app-token",)"
+                    R"("bot_user_id":"U0TESTUSER"}})");
+        ok = ok && check(r.sent, 3632, "the Slack create request did not complete");
+        ok = ok && check(r.code == 201, 3633,
+                         "create returned " + std::to_string(r.code) + ": " + r.body);
+        r = request("GET", slackPath, "");
+        ok = ok && check(r.sent && r.code == 200, 3634,
+                         "GET returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(has(r, "\"app_token\":\"***\""), 3635,
+                         "app_token is not masked: " + r.body);
+        ok = ok && check(!has(r, "test-only-app-token"), 3636,
+                         "the app token is in the response in clear: " + r.body);
+        ok = ok && check(has(r, "\"bot_user_id\":\"U0TESTUSER\""), 3637,
+                         "a non-secret key must stay in clear: " + r.body);
+
+        r = request("POST", "/api/v1/channels",
+                    R"({"name":"maskbsky","type":"bluesky","enabled":false,)"
+                    R"("config":{"handle":"test.invalid","app_password":"test-only-app-password",)"
+                    R"("access_jwt":"test-only-access-jwt","refresh_jwt":"test-only-refresh-jwt"}})");
+        ok = ok && check(r.sent, 3638, "the Bluesky create request did not complete");
+        ok = ok && check(r.code == 201, 3639,
+                         "create returned " + std::to_string(r.code) + ": " + r.body);
+        r = request("GET", bskyPath, "");
+        ok = ok && check(r.sent && r.code == 200, 3640,
+                         "GET returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(has(r, "\"access_jwt\":\"***\""), 3641,
+                         "access_jwt is not masked: " + r.body);
+        ok = ok && check(has(r, "\"refresh_jwt\":\"***\""), 3642,
+                         "refresh_jwt is not masked: " + r.body);
+        ok = ok && check(has(r, "\"app_password\":\"***\""), 3643,
+                         "app_password is no longer masked: " + r.body);
+        ok = ok && check(has(r, "\"handle\":\"test.invalid\""), 3644,
+                         "the handle must stay in clear: " + r.body);
+        ok = ok && check(!has(r, "test-only-access-jwt") && !has(r, "test-only-refresh-jwt")
+                             && !has(r, "test-only-app-password"),
+                         3645, "a Bluesky secret is in the response in clear: " + r.body);
+
+        // The list route shows all three the same way.
+        r = request("GET", "/api/v1/channels", "");
+        ok = ok && check(r.sent && r.code == 200, 3646,
+                         "list returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(has(r, "\"app_token\":\"***\"") && has(r, "\"access_jwt\":\"***\"")
+                             && has(r, "\"refresh_jwt\":\"***\""),
+                         3647, "the list does not show all three keys masked: " + r.body);
+        ok = ok && check(!has(r, "test-only-app-token") && !has(r, "test-only-access-jwt")
+                             && !has(r, "test-only-refresh-jwt"),
+                         3648, "the list returns one of the three in clear: " + r.body);
+
+        request("DELETE", slackPath, "");
+        request("DELETE", bskyPath, "");
         request("DELETE", path, "");
         if (!ok) {
             kernel.Stop();
