@@ -165,6 +165,7 @@ const formData = ref({
   nextcloud_respond_in_dm: true,
   nextcloud_respond_in_group_on_mention: true,
   nextcloud_group_mention_trigger: '',
+  nextcloud_notify_calls: false,
   // Common: message batching (Ticket 114)
   min_response_interval: 0,
   // Common: pre-chain aggregation window (ms) — burst arrivals batch into one turn
@@ -280,6 +281,7 @@ function resetForm(): void {
     nextcloud_respond_in_dm: true,
     nextcloud_respond_in_group_on_mention: true,
     nextcloud_group_mention_trigger: '',
+    nextcloud_notify_calls: false,
     min_response_interval: 0,
     aggregation_window_ms: 0,
     allow_interjection: true,
@@ -363,6 +365,27 @@ function loadIrcConfig(cfg: Record<string, any>): void {
   formData.value.irc_use_tls = String(cfg.use_tls ?? 'false') === 'true';
 }
 
+// #370: the stored watch list has two shapes — a JSON array of room
+// tokens, or that array encoded as a string, which is what buildConfig()
+// writes. Read both into the one-token-per-line text of the form field.
+// Anything else reads as an empty field, as before.
+function watchTokensToText(stored: unknown): string {
+  let list: unknown = stored;
+  if (typeof stored === 'string') {
+    try {
+      list = JSON.parse(stored);
+    } catch {
+      return '';
+    }
+  }
+  return Array.isArray(list)
+    ? list.filter((item) => typeof item === 'string').join('\n')
+    : '';
+}
+
+// The update route keeps every stored key a request leaves out (#367), so a
+// field the user emptied is sent as null to clear it. A secret left blank is
+// left out instead, which keeps the stored secret.
 function buildConfig(): Record<string, unknown> {
   const type = formData.value.type;
   let cfg: Record<string, unknown> = {};
@@ -405,7 +428,7 @@ function buildConfig(): Record<string, unknown> {
     // Never overwrite an existing token with an empty string
     if (formData.value.mastodon_access_token) cfg.access_token = formData.value.mastodon_access_token;
     const poll = Number(formData.value.mastodon_poll_interval);
-    if (poll && poll >= 15) cfg.poll_interval = poll;
+    cfg.poll_interval = poll && poll >= 15 ? poll : null;
     return cfg;
   }
   if (type === 'email') {
@@ -423,7 +446,7 @@ function buildConfig(): Record<string, unknown> {
       tier: formData.value.twitter_tier || 'free',
       agent_id: formData.value.agent_id || '',
     };
-    if (formData.value.twitter_client_id) cfg.client_id = formData.value.twitter_client_id;
+    cfg.client_id = formData.value.twitter_client_id || null;
     if (formData.value.twitter_client_secret) cfg.client_secret = formData.value.twitter_client_secret;
     if (formData.value.twitter_access_token) cfg.access_token = formData.value.twitter_access_token;
     if (formData.value.twitter_refresh_token) cfg.refresh_token = formData.value.twitter_refresh_token;
@@ -438,15 +461,18 @@ function buildConfig(): Record<string, unknown> {
       monitor_all_channels: String(formData.value.discord_monitor_all_channels),
     };
     if (formData.value.discord_bot_token) cfg.bot_token = formData.value.discord_bot_token;
-    if (formData.value.discord_application_id) cfg.application_id = formData.value.discord_application_id;
+    cfg.application_id = formData.value.discord_application_id || null;
     const monitored = formData.value.discord_monitored_channels
       .split(/[\n,]/).map((x) => x.trim()).filter((x) => x.length > 0);
-    if (monitored.length > 0) cfg.monitored_channels = monitored;
+    cfg.monitored_channels = monitored.length > 0 ? monitored : null;
     if (formData.value.discord_dm_whitelist_enabled) {
       cfg.dm_whitelist_enabled = 'true';
       const users = formData.value.discord_allowed_dm_users
         .split(/[\n,]/).map((x) => x.trim()).filter((x) => x.length > 0);
-      if (users.length > 0) cfg.allowed_dm_users = users;
+      cfg.allowed_dm_users = users.length > 0 ? users : null;
+    } else {
+      cfg.dm_whitelist_enabled = null;
+      cfg.allowed_dm_users = null;
     }
     return cfg;
   }
@@ -461,12 +487,12 @@ function buildConfig(): Record<string, unknown> {
     if (formData.value.slack_app_token) cfg.app_token = formData.value.slack_app_token;
     const monitored = formData.value.slack_monitored_channels
       .split(/[\n,]/).map((x) => x.trim()).filter((x) => x.length > 0);
-    if (monitored.length > 0) cfg.monitored_channels = monitored;
+    cfg.monitored_channels = monitored.length > 0 ? monitored : null;
     return cfg;
   }
   if (type === 'whatsapp') {
     cfg = { agent_id: formData.value.agent_id || '' };
-    if (formData.value.whatsapp_auth_dir) cfg.auth_dir = formData.value.whatsapp_auth_dir;
+    cfg.auth_dir = formData.value.whatsapp_auth_dir || null;
     return cfg;
   }
   if (type === 'moltbook') {
@@ -484,14 +510,14 @@ function buildConfig(): Record<string, unknown> {
       respond_in_group_on_mention: String(formData.value.nextcloud_respond_in_group_on_mention),
     };
     if (formData.value.nextcloud_app_password) cfg.app_password = formData.value.nextcloud_app_password;
-    if (formData.value.nextcloud_group_mention_trigger.trim()) {
-      cfg.group_mention_trigger = formData.value.nextcloud_group_mention_trigger.trim();
-    }
+    const trigger = formData.value.nextcloud_group_mention_trigger.trim();
+    cfg.group_mention_trigger = trigger ? trigger : null;
     const tokens = formData.value.nextcloud_watch_tokens
       .split(/[\n,]/).map((x) => x.trim()).filter((x) => x.length > 0);
-    if (tokens.length > 0) {
-      cfg.watch_tokens = JSON.stringify(tokens);
-    }
+    cfg.watch_tokens = tokens.length > 0 ? JSON.stringify(tokens) : null;
+    // Call notices are opt-in (#371). The adapter honours only the exact
+    // string "true"; a cleared box sends null, which removes the key on update.
+    cfg.notify_calls = formData.value.nextcloud_notify_calls ? 'true' : null;
     return cfg;
   }
   return cfg;
@@ -618,18 +644,13 @@ function openEdit(item: ChannelInfo): void {
     formData.value.nextcloud_respond_in_dm = String(cfg.respond_in_dm ?? 'true') === 'true';
     formData.value.nextcloud_respond_in_group_on_mention = String(cfg.respond_in_group_on_mention ?? 'true') === 'true';
     formData.value.nextcloud_group_mention_trigger = String(cfg.group_mention_trigger ?? '');
-    // Parse watch_tokens (stored as JSON array string)
-    const wtStr = String(cfg.watch_tokens ?? '');
-    if (wtStr) {
-      try {
-        const arr = JSON.parse(wtStr);
-        formData.value.nextcloud_watch_tokens = Array.isArray(arr) ? arr.join('\n') : '';
-      } catch {
-        formData.value.nextcloud_watch_tokens = '';
-      }
-    } else {
-      formData.value.nextcloud_watch_tokens = '';
-    }
+    // #370: watch_tokens is stored as a JSON array or as that array encoded
+    // as a string (the shape this form writes). Read both, so a list stored
+    // through the API shows up here instead of as an empty field.
+    formData.value.nextcloud_watch_tokens = watchTokensToText(cfg.watch_tokens);
+    // The adapter honours only the exact string "true" and reads anything
+    // else as off (#371), so the box shows what the adapter will do.
+    formData.value.nextcloud_notify_calls = cfg.notify_calls === 'true';
     formData.value.agent_id = String(cfg.agent_id ?? '');
   }
 
@@ -1228,6 +1249,14 @@ onMounted(async () => {
                 label="Mention Trigger (optional)"
                 hint="String that triggers a response in group chats. Defaults to @username"
                 density="comfortable"
+                class="mb-2"
+              />
+              <v-checkbox
+                v-model="formData.nextcloud_notify_calls"
+                label="Tell the agent when a call starts or ends"
+                hint="Sends the agent a message when a call starts or ends in a watched conversation, with the command to join. Off by default."
+                density="comfortable"
+                persistent-hint
                 class="mb-2"
               />
               <v-alert type="info" variant="tonal" density="compact" class="mb-2">

@@ -19,6 +19,7 @@
 #include <set>
 #include <map>
 #include <unistd.h>
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -85,7 +86,112 @@ ChannelsTool::ChannelsTool()
         "Use 'list' to see available instances. Use 'describe' to see "
         "which actions a specific adapter supports. Platform availability "
         "depends on configuration.")
-{}
+{
+#ifdef ANIMUS_WITH_CALLS
+    RegisterCallsPlugin();
+#endif
+}
+
+#ifdef ANIMUS_WITH_CALLS
+void ChannelsTool::RegisterCallsPlugin() {
+    CompositePlugin cp;
+    cp.id = "calls";
+    cp.name = "Nextcloud Talk calls";
+    cp.capabilities = {"join", "leave", "status", "say"};
+
+    ToolParameter room;
+    room.name = "room";
+    room.type = "string";
+    room.description = "Talk room token to join (from an invite or a "
+                       "call notification).";
+    room.required = true;
+    cp.actionSchemas["join"] = {room};
+    cp.actionSchemas["leave"] = {};
+    cp.actionSchemas["status"] = {};
+
+    // #338: the publish leg. One phrase; spoken in full or not at all.
+    ToolParameter text;
+    text.name = "text";
+    text.type = "string";
+    // #382: ask for one or two sentences per call, as the Dec 9 design
+    // note said the description would. A phrase, once started, plays to
+    // its end, so the gap between phrases is the only place a listener
+    // can answer.
+    text.description = "What to say into the call. One or two short "
+                       "sentences: a listener can only answer between "
+                       "phrases. At most 256 characters. Blocks until it "
+                       "has been spoken.";
+    text.required = true;
+    cp.actionSchemas["say"] = {text};
+
+    // Handler reads m_channelManager at CALL time (wired in Initialize,
+    // after the ctor).
+    cp.handler = [this](const ToolCall& call) -> ToolResult {
+        ToolResult result;
+        result.call_id = call.id;
+        auto args = ParseArgs(call.arguments);
+        if (args.isNull()) {
+            result.success = false;
+            result.error = "failed to parse arguments";
+            return result;
+        }
+        const std::string action = GetStringField(args, "action");
+        const std::string instance =
+            ExtractInstanceName(GetStringField(args, "platform_id"));
+        if (instance.empty()) {
+            result.success = false;
+            result.error = "platform_id is required for action: " + action;
+            return result;
+        }
+        if (!m_channelManager) {
+            result.success = false;
+            result.error = "channel manager not wired";
+            return result;
+        }
+        std::string err;
+        if (action == "join") {
+            const std::string room = GetStringField(args, "room");
+            result.success = m_channelManager->JoinCall(instance, room, &err);
+            result.output = result.success
+                ? "Joined call in room " + room
+                : "";
+        } else if (action == "leave") {
+            result.success = m_channelManager->LeaveCall(instance, &err);
+            result.output = result.success ? "Left the call" : "";
+        } else if (action == "status") {
+            const Json::Value status = m_channelManager->CallStatus(instance);
+            if (status.empty()) {
+                // The manager answers an empty object when it has no calls
+                // adapter by that name: none exists, none is started, or the
+                // channel is not a calls channel. Name it: a failure with no
+                // reason is a silent no-op (#336).
+                result.success = false;
+                err = "no started calls channel by that name: " + instance;
+            } else {
+                result.success = true;
+                result.output = ResultToJsonString(status);
+            }
+        } else if (action == "say") {
+            // #338: blocks for the publisher, the synthesis and the
+            // playback. True only when every frame of the phrase went
+            // out; a refusal says why in err.
+            const std::string text = GetStringField(args, "text");
+            result.success = m_channelManager->SayCall(instance, text, &err);
+            result.output = result.success
+                ? "Said into the call: " + text
+                : "";
+        } else {
+            result.success = false;
+            result.error = "unknown calls action: " + action;
+            return result;
+        }
+        if (!result.success) result.error = err;
+        return result;
+    };
+
+    RegisterPlugin(cp);
+}
+#endif // ANIMUS_WITH_CALLS
 
 
 // ── Secret masking for channel config in tool output (#15 hardening) ──
@@ -113,9 +219,10 @@ ToolDefinition ChannelsTool::GetDefinition() const {
         return def;
     }
     auto def = CompositeTool::GetDefinition();
-    // Social tool is excluded from auto-reply sessions (chat/wall) —
-    // the agent should produce plain text replies, and the plumbing
-    // handles delivery via SendAutoReply.
+    // #328: channels tool is excluded from auto-reply sessions (chat/wall) —
+    // channel-dispatch sessions ride the "default" type and keep tool
+    // access, which #328 tool delivery relies on (replies via the
+    // reply/send_message actions; text bodies never auto-return).
     def.session_types = {"consolidation", "default"};
     return def;
 }
@@ -1058,7 +1165,7 @@ bool ChannelsTool::ResolveOutboundFiles(Json::Value& args,
         if (!altText.empty()) d["alt_text"] = altText;
         if (machineAlt) d["alt_text_source"] = "machine";
         if (!altError.empty())
-            d["alt_error"] = altError.substr(0, 200);
+            d["alt_error"] = Utf8Text::Prefix(altError, 200);
         // exact byte size — slack's getUploadURLExternal requires length
         d["size"] = static_cast<Json::UInt64>(size);
         descriptors.append(d);

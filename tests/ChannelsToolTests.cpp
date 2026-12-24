@@ -125,9 +125,13 @@ void TestChannelsToolPluginRegistration() {
     auto listData = ParseResult(listResult.output);
     Assert(listData["status"].asInt() == 200, "list status should be 200");
     Assert(listData["data"].isArray(), "list data should be array");
-    Assert(listData["data"].size() == 1, "should list 1 plugin");
-    Assert(listData["data"][0]["type"].asString() == "bluesky",
-           "listed plugin type should be bluesky");
+    // #336: builtin C++ plugins (calls) may also register — assert the
+    // registered plugin is LISTED, not an exact count.
+    bool blueskyListed = false;
+    for (const auto& entry : listData["data"]) {
+        if (entry.get("type", "").asString() == "bluesky") blueskyListed = true;
+    }
+    Assert(blueskyListed, "registered bluesky plugin should be listed");
 
     std::cerr << " done\n";
 }
@@ -385,7 +389,13 @@ return "registered"
 
     Assert(listResult.success, "list should succeed");
     auto listData = ParseResult(listResult.output);
-    Assert(listData["data"].size() == 1, "should list 1 adapter");
+    // #336: builtin C++ plugins (calls) may also register — assert the
+    // Lua-backed adapter is LISTED, not an exact count.
+    bool luaAdapterListed = false;
+    for (const auto& entry : listData["data"]) {
+        if (entry.get("type", "").asString() == "bluesky") luaAdapterListed = true;
+    }
+    Assert(luaAdapterListed, "registered Lua-backed adapter should be listed");
 
     std::cerr << " done\n";
 }
@@ -739,6 +749,138 @@ void TestOutboundAutoAlt() {
     unlink(dbTpl);
 }
 
+#ifdef ANIMUS_WITH_CALLS
+// ============================================================================
+// Test: #382 — the `say` description asks for one or two sentences
+// ============================================================================
+
+// The Dec 9 design note (#338, comment 7534908102) says the tool description
+// asks for one or two sentences per call: a phrase, once started, plays to
+// its end, so the gap between phrases is the only place a listener can
+// answer. The cap and the blocking stay in the wording.
+// GetPlugin() is protected on the composite; a subclass is the test's
+// window onto a plugin's action schemas.
+class CallsPluginProbe : public ChannelsTool {
+public:
+    const CompositePlugin* Calls() const { return GetPlugin("calls"); }
+};
+
+void TestSayDescriptionAsksForSentences() {
+    std::cerr << "  TestSayDescriptionAsksForSentences...";
+
+    CallsPluginProbe tool;
+    const CompositePlugin* calls = tool.Calls();
+    Assert(calls != nullptr, "#382: the calls plugin is registered");
+    if (!calls) {
+        std::cerr << " done.\n";
+        return;
+    }
+    const auto it = calls->actionSchemas.find("say");
+    Assert(it != calls->actionSchemas.end(), "#382: the calls plugin has a say action");
+    if (it == calls->actionSchemas.end()) {
+        std::cerr << " done.\n";
+        return;
+    }
+    Assert(!it->second.empty() && it->second[0].name == "text",
+           "#382: say takes a text parameter");
+    if (it->second.empty()) {
+        std::cerr << " done.\n";
+        return;
+    }
+    const std::string& description = it->second[0].description;
+    Assert(description.find("sentences") != std::string::npos,
+           "#382: the say description asks for sentences, got: " + description);
+    Assert(description.find("256") != std::string::npos,
+           "#382: the say description keeps the character cap, got: " + description);
+    Assert(description.find("Blocks until") != std::string::npos,
+           "#382: the say description says it blocks, got: " + description);
+
+    std::cerr << " done.\n";
+}
+#endif
+
+#ifdef ANIMUS_WITH_CALLS
+// ============================================================================
+// Test: #336 — the call.status verb, through the tool
+// ============================================================================
+
+// The path under test: the channels tool's `status` action, by instance
+// name, through ChannelManager to the calls adapter's CallStatus(), and
+// back as the tool's result.
+//
+// Test seam: a fresh ChannelManager is not running, so RestartChannel takes
+// its synchronous branch and starts the adapter inline. Starting a calls
+// adapter opens no connection (the signaling client is created per call),
+// so this runs offline.
+void TestCallStatusVerb() {
+    std::cerr << "  TestCallStatusVerb...";
+
+    HttpClient http;
+    ChannelManager manager(http, nullptr, {}, {});
+    ChannelsTool tool;
+    tool.SetChannelManager(&manager);
+
+    ChannelState st;
+    st.name = "seat";
+    st.type = "calls";
+    st.enabled = true;
+    st.config = Json::Value(Json::objectValue);
+    st.config["nextcloud_url"] = "https://cloud.example.test";
+    st.config["username"] = "seat";
+    st.config["app_password"] = "test-only-app-password";
+    st.config["tts_url"] = "http://tts.example.test:5000";
+    std::string err;
+    Assert(manager.CreateChannel(st, &err), "#336 create the calls channel: " + err);
+    Assert(manager.RestartChannel("seat", &err), "#336 start the calls channel: " + err);
+
+    const auto status = [&](const std::string& platformId) {
+        ToolCall call;
+        call.id = "t336-status";
+        call.arguments = MakeToolCall("status", platformId);
+        return tool.Execute(call);
+    };
+
+    // 1. Armed, not in a call: a success that says so.
+    {
+        const ToolResult r = status("calls:seat");
+        Assert(r.success,
+               "#336 status on an armed seat reports success, error: " + r.error);
+        const Json::Value out = ParseResult(r.output);
+        Assert(out.isObject() && out["status"].asInt() == 200,
+               "#336 status wraps the body as status 200, got: " + r.output);
+        const Json::Value data = out["data"];
+        Assert(data.isObject() && data.isMember("in_call") && !data["in_call"].asBool(),
+               "#336 status reports in_call false on an armed seat, got: " + r.output);
+        Assert(data.isMember("room") && data["room"].asString().empty(),
+               "#336 status reports an empty room when no call is up, got: " + r.output);
+        // tts_url is set on this seat, and it is not in a call: `say`
+        // would be refused, so can_say is false. Until Dec 17 this field
+        // read the configuration alone, and a live call reported it true
+        // while say after say was refused.
+        Assert(data.isMember("can_say") && !data["can_say"].asBool(),
+               "#336 status reports can_say false on a seat that is not in "
+               "a call, though tts_url is set, got: " + r.output);
+        Assert(data.isMember("speaking") && !data["speaking"].asBool(),
+               "#336 status reports speaking false with nothing in flight, "
+               "got: " + r.output);
+        Assert(!data.isMember("state") && !data.isMember("participants"),
+               "#336 status carries no signaling state when no call is up, got: " + r.output);
+    }
+
+    // 2. No calls channel by that name: a refusal that says so. The
+    //    manager answers an empty object; before the fix the tool failed
+    //    with no reason at all.
+    {
+        const ToolResult r = status("calls:nosuchseat");
+        Assert(!r.success, "#336 status on an unknown instance reports failure");
+        Assert(r.error.find("nosuchseat") != std::string::npos,
+               "#336 the refusal names the instance, got error: '" + r.error + "'");
+    }
+
+    std::cerr << " done.\n";
+}
+#endif
+
 int main() {
     std::cerr << "ChannelsTool tests:\n";
 
@@ -750,6 +892,10 @@ int main() {
     TestChannelsToolMissingAction();
     TestChannelsToolWithLuaAdapter();
     TestIrcBridgeInferenceAndGate();
+#ifdef ANIMUS_WITH_CALLS
+    TestSayDescriptionAsksForSentences();
+    TestCallStatusVerb();
+#endif
 
     std::cerr << "\n";
     if (g_failures > 0) {

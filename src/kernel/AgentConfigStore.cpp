@@ -94,6 +94,22 @@ std::string AgentConfigStore::Get(const std::string& agentId,
     return raw;
 }
 
+std::string AgentConfigStore::ReadPersisted(const std::string& agentId,
+                                             const std::string& key) const {
+    // Deliberately skips the cache: after Set() the cache holds the written
+    // value whether or not the row was accepted, so it can say nothing here.
+    if (!m_store) return {};
+    auto stmt = m_store->Prepare(
+        "SELECT value FROM agent_config WHERE agent_id = ? AND key = ?");
+    if (!stmt) return {};
+    stmt->BindText(1, agentId);
+    stmt->BindText(2, key);
+    std::string value;
+    if (stmt->Step()) value = stmt->ColumnText(0);
+    stmt->Finalize();
+    return value;
+}
+
 void AgentConfigStore::OnSyncApplied(const std::string& table, const std::string& rowKey) {
     if (table != "agent_config") return;
     // rowKey is the escaped composite pair agent_id \x1F key — invalidate

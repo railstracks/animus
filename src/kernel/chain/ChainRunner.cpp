@@ -11,6 +11,8 @@
 #include "animus_kernel/SessionManager.h"
 #include "animus_kernel/ContextProviderRegistry.h"
 #include "animus_kernel/llm/LLMProviderBase.h"
+#include "animus_kernel/ToolCallSanitizer.h"
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -236,6 +238,27 @@ void ChainRunner::ResolveAgentOverrides(
 // Non-streaming on session — pre-resolved overload (preferred)
 // ============================================================================
 
+// #295: the Active session has one writer, the active runtime. Its only
+// user message is the mission text, which the runtime stores on a session
+// that has never carried a chain; every later step resubmits the history
+// as it stands. A chain asked to store a user message on one is routed
+// wrong, so it refuses before writing anything. The message itself stays
+// out of the log.
+static bool RefusesActiveSessionUserTurn(const SessionAccess& session,
+                                         const ExecutionRequest& req,
+                                         const std::string& userMessage,
+                                         ChainResult* result) {
+    if (req.skipUserTurn || session.SessionType() != kActiveSessionType) {
+        return false;
+    }
+    result->error = "an Active session takes no user message: its one user message is its "
+                    "mission text, and every step resubmits the history as it stands";
+    ALOG_ERROR("chain", "refused to store a user message on the Active session: session="
+              << session.Id() << " agent=" << session.AgentId()
+              << " message_bytes=" << userMessage.size());
+    return true;
+}
+
 ChainResult ChainRunner::ExecuteOnSession(
     SessionAccess& session,
     const std::string& userMessage,
@@ -247,14 +270,21 @@ ChainResult ChainRunner::ExecuteOnSession(
     ChainResult result;
     const auto start = std::chrono::steady_clock::now();
 
-    // Store user turn
-    SessionTurn userTurn;
-    userTurn.role = "user";
-    userTurn.content = userMessage;
-    userTurn.unix_ms = NowUnixMs();
-    userTurn.author = req.author;  // #133
-    session.AddTurn(std::move(userTurn));
-    m_sessions.FlushSession(session.Id());
+    // Store user turn — skipped on a resubmit (#295), where the stored
+    // history goes back as it stands.
+    // #295, one writer: an Active session takes none, resubmit or not.
+    if (RefusesActiveSessionUserTurn(session, req, userMessage, &result)) {
+        return result;
+    }
+    if (!req.skipUserTurn) {
+        SessionTurn userTurn;
+        userTurn.role = "user";
+        userTurn.content = userMessage;
+        userTurn.unix_ms = NowUnixMs();
+        userTurn.author = req.author;  // #133
+        session.AddTurn(std::move(userTurn));
+        m_sessions.FlushSession(session.Id());
+    }
 
     // Assemble context from the provider registry.
     std::string resolvedSystemPrompt = req.systemPrompt;
@@ -295,7 +325,8 @@ ChainResult ChainRunner::ExecuteOnSession(
         // Assemble prompt
         auto assembly = m_assembler.BuildFromAccess(
             session, "", resolvedSystemPrompt,
-            req.model, req.contextWindow);
+            req.model, req.contextWindow,
+            PromptAssembler::kDefaultCompactionThreshold, req.maxCompletionTokens);
         // Non-streaming execution must request a non-stream response body.
         assembly.request.stream = false;
 
@@ -440,6 +471,48 @@ ChainResult ChainRunner::ExecuteOnSession(
 }
 
 // ============================================================================
+// Request resolution (#295 active mode) — the legacy overloads' request,
+// built without running anything
+// ============================================================================
+
+ExecutionRequest ChainRunner::BuildResolvedRequest(
+    const SessionAccess& session,
+    const std::string& systemPrompt,
+    const std::string& providerId,
+    const std::string& configId,
+    const std::string& model,
+    std::size_t contextWindowTokens,
+    const std::string& reasoningEffortOverride,
+    bool reasoningEnabledOverride,
+    bool hasReasoningEnabledOverride,
+    const std::string& author) const {
+
+    ExecutionRequest req;
+    ResolveAgentOverrides(session, systemPrompt, providerId, configId, model,
+                          contextWindowTokens, hasReasoningEnabledOverride,
+                          reasoningEnabledOverride, reasoningEffortOverride, req);
+    req.author = author;  // #133: attribution onto the stored user turn
+    return req;
+}
+
+// ============================================================================
+// Resubmit (#295 active mode) — the stored history, no new user turn
+// ============================================================================
+
+ChainResult ChainRunner::ResumeOnSession(
+    SessionAccess& session,
+    const ExecutionRequest& req,
+    ChainThinkingCallback thinkingCallback,
+    ChainToolCallCallback toolCallCallback,
+    ChainAssistantMessageCallback assistantMessageCallback) {
+    ExecutionRequest resumeReq = req;
+    resumeReq.skipUserTurn = true;
+    return ExecuteOnSession(session, "", resumeReq,
+                            thinkingCallback, toolCallCallback,
+                            assistantMessageCallback);
+}
+
+// ============================================================================
 // Non-streaming on session — legacy overload (delegates to pre-resolved)
 // ============================================================================
 
@@ -459,11 +532,10 @@ ChainResult ChainRunner::ExecuteOnSession(
     bool hasReasoningEnabledOverride,
     const std::string& author) {
 
-    ExecutionRequest req;
-    ResolveAgentOverrides(session, systemPrompt, providerId, configId, model,
-                          contextWindowTokens, hasReasoningEnabledOverride,
-                          reasoningEnabledOverride, reasoningEffortOverride, req);
-    req.author = author;  // #133: attribution onto the stored user turn
+    ExecutionRequest req = BuildResolvedRequest(
+        session, systemPrompt, providerId, configId, model, contextWindowTokens,
+        reasoningEffortOverride, reasoningEnabledOverride,
+        hasReasoningEnabledOverride, author);
     return ExecuteOnSession(session, userMessage, req,
                             thinkingCallback, toolCallCallback, assistantMessageCallback);
 }
@@ -486,14 +558,21 @@ ChainResult ChainRunner::ExecuteStreamingOnSession(
     ChainResult result;
     const auto start = std::chrono::steady_clock::now();
 
-    // Store user turn
-    SessionTurn userTurn;
-    userTurn.role = "user";
-    userTurn.content = userMessage;
-    userTurn.unix_ms = NowUnixMs();
-    userTurn.author = req.author;  // #133
-    session.AddTurn(std::move(userTurn));
-    m_sessions.FlushSession(session.Id());
+    // Store user turn — skipped on a resubmit (#295), where the stored
+    // history goes back as it stands.
+    // #295, one writer: an Active session takes none, resubmit or not.
+    if (RefusesActiveSessionUserTurn(session, req, userMessage, &result)) {
+        return result;
+    }
+    if (!req.skipUserTurn) {
+        SessionTurn userTurn;
+        userTurn.role = "user";
+        userTurn.content = userMessage;
+        userTurn.unix_ms = NowUnixMs();
+        userTurn.author = req.author;  // #133
+        session.AddTurn(std::move(userTurn));
+        m_sessions.FlushSession(session.Id());
+    }
 
     // Assemble context from the provider registry.
     std::string resolvedSystemPrompt = req.systemPrompt;
@@ -538,7 +617,8 @@ ChainResult ChainRunner::ExecuteStreamingOnSession(
         // Assemble prompt
         auto assembly = m_assembler.BuildFromAccess(
             session, "", resolvedSystemPrompt,
-            req.model, req.contextWindow);
+            req.model, req.contextWindow,
+            PromptAssembler::kDefaultCompactionThreshold, req.maxCompletionTokens);
         assembly.request.stream = true;
 
         // Inject per-step runtime context for temporal awareness
@@ -742,6 +822,27 @@ ChainResult ChainRunner::ExecuteStreamingOnSession(
 }
 
 // ============================================================================
+// Streaming resubmit (#295 active mode) — the stored history, no new user turn
+// ============================================================================
+
+ChainResult ChainRunner::ResumeStreamingOnSession(
+    SessionAccess& session,
+    const ExecutionRequest& req,
+    llm::LLMTokenCallback tokenCallback,
+    ChainTextCallback textCallback,
+    ChainToolEventCallback toolEventCallback,
+    ChainThinkingCallback thinkingCallback,
+    ChainToolCallCallback toolCallCallback,
+    ChainAssistantMessageCallback assistantMessageCallback) {
+    ExecutionRequest resumeReq = req;
+    resumeReq.skipUserTurn = true;
+    return ExecuteStreamingOnSession(session, "", resumeReq, std::move(tokenCallback),
+                                     textCallback, toolEventCallback,
+                                     thinkingCallback, toolCallCallback,
+                                     assistantMessageCallback);
+}
+
+// ============================================================================
 // Streaming on session — legacy overload (delegates to pre-resolved)
 // ============================================================================
 
@@ -868,6 +969,22 @@ bool ChainRunner::ProcessResponse(
               << " content_len=" << content.size()
               << " thinking_len=" << thinkingContent.size());
 
+    // ========================================================================
+    // #307: sanitize tool-call arguments BEFORE building the turn. A malformed
+    // arguments JSON used to be persisted verbatim and replayed on every later
+    // request — providers reject the whole request with HTTP 400 and the
+    // session was permanently bricked. Sanitized form is what gets persisted,
+    // executed, and replayed, so all three surfaces agree.
+    // ========================================================================
+    ToolCallSanitizeStats sanitizeStats;
+    if (!response.tool_calls.empty()) {
+        SanitizeToolCallArgs(response.tool_calls, sanitizeStats);
+        for (std::size_t i = 0; i < sanitizeStats.notes.size(); ++i) {
+            ALOG_WARNING("chain", "#307 sanitized tool-call arguments: "
+                      << sanitizeStats.notes[i]);
+        }
+    }
+
     // 1. Store assistant turn with thinking_content as a property.
     //    thinking_content is never sent to the LLM (excluded by PromptAssembler),
     //    but displayed in the UI as a collapsible block.
@@ -880,6 +997,10 @@ bool ChainRunner::ProcessResponse(
         assistantTurn.unix_ms = NowUnixMs();
         for (const auto& call : response.tool_calls) {
             assistantTurn.tool_calls.push_back(FromLLM(call));
+        }
+        if (sanitizeStats.sanitized_count > 0) {
+            assistantTurn.metadata = MergeSanitizeMarkersIntoMetadata(
+                assistantTurn.metadata, sanitizeStats);
         }
         session.AddTurn(std::move(assistantTurn));
         m_sessions.FlushSession(session.Id());
@@ -950,16 +1071,17 @@ bool ChainRunner::ProcessResponse(
         // Configurable per-agent via budget.maxToolResultChars (default: 75000 chars, ~25k tokens).
         // Truncated results include a notice so the LLM knows data was omitted.
         if (toolResult.output.size() > maxToolResultChars) {
-            const std::size_t omitted = toolResult.output.size() - maxToolResultChars;
-            toolResult.output = toolResult.output.substr(0, maxToolResultChars)
+            const std::size_t kept = Utf8Text::PrefixLength(toolResult.output, maxToolResultChars);
+            const std::size_t omitted = toolResult.output.size() - kept;
+            toolResult.output = toolResult.output.substr(0, kept)
                 + "\n\n[... tool output truncated: "
                 + std::to_string(omitted)
                 + " chars omitted (limit: "
                 + std::to_string(maxToolResultChars)
                 + " chars). Use a narrower query or save to file. ...]";
             ALOG_WARNING("chain", "Tool " << call.name
-                      << " output truncated: " << (maxToolResultChars + omitted)
-                      << " chars -> " << maxToolResultChars);
+                      << " output truncated: " << (kept + omitted)
+                      << " chars -> " << kept);
         }
 
         // Store tool result turn

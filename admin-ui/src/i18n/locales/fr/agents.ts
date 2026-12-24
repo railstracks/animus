@@ -32,6 +32,7 @@ export const agents = {
         identity: 'Identité',
         model: 'Modèle',
         reasoning: 'Raisonnement',
+        active: "Mode actif",
         budget: 'Budget',
         tools: 'Outils'
       },
@@ -81,6 +82,25 @@ export const agents = {
       enableAll: 'Activer tout',
       clearAll: 'Tout effacer',
       noToolsLoaded: 'Aucun outil chargé. Démarrez le noyau pour enregistrer les outils.',
+      activeEnabled: "Mode actif",
+      activeEnabledHint: "La boucle de pas propre de l'agent : exécuter un pas, attendre, exécuter le suivant. Il ne reçoit aucun message.",
+      activeIntro: "Activé, l'agent tient une session à lui et l'exécute sans que personne ne lui écrive, avec les outils de cet agent. Régler les chiffres ci-dessous avant d'activer — ils sont enregistrés avec l'agent.",
+      activeCooldown: "Délai entre les pas (ms)",
+      activeCooldownHint: "Temps d'attente après la fin d'un pas avant le suivant. 0 = pas d'attente.",
+      activeMaxSteps: "Pas par session active",
+      activeMaxStepsHint: "La session active est archivée après ce nombre de pas et l'agent reste arrêté jusqu'à ce que ce commutateur soit éteint puis rallumé. 0 = sans limite.",
+      activeDailyStepBudget: "Pas par jour",
+      activeDailyStepBudgetHint: "Pas que cet agent peut exécuter par journée UTC. 0 = sans limite.",
+      activeMaxCompletionTokens: "Jetons de complétion max par pas",
+      activeMaxCompletionTokensHint: "Par appel de modèle, raisonnement inclus. 0 = la valeur par défaut du fournisseur.",
+      activeModel: "Modèle de la session active (remplacement)",
+      activeModelHint: "Laisser vide pour le modèle de cet agent. Sinon « provider/model_id », ou un id de modèle chez le fournisseur de cet agent.",
+      activeMission: "Mission",
+      activeMissionHint: "Le seul message que reçoit la session active. Laisser vide pour la mission par défaut du noyau.",
+      activeWarningTitle: "Activer le mode actif ?",
+      activeWarningBody: "Cet agent va démarrer une session à lui et continuer d'exécuter des pas — chacun une exécution complète de sa chaîne — jusqu'à ce qu'on l'éteigne, qu'il atteigne sa limite de pas ou qu'il épuise ses pas du jour.",
+      activeWarningAdvice: "Il agit avec les outils de cet agent de sa propre initiative. Un délai de 0 enchaîne les pas.",
+      activeWarningConfirm: "Activer",
       create: 'Créer',
       save: 'Enregistrer',
       cancel: 'Annuler'
@@ -90,6 +110,7 @@ export const agents = {
     deleteSuccess: 'Agent "{id}" supprimé.',
     errors: {
       loadFailed: 'Échec du chargement des agents',
-      providerModelRequired: 'Le fournisseur et le modèle sont requis.'
+      providerModelRequired: 'Le fournisseur et le modèle sont requis.',
+      activeLimits: "Saisir un nombre entier, 0 ou plus (0 = sans limite).",
     }
   } as const;

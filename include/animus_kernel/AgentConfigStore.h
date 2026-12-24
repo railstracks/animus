@@ -68,6 +68,15 @@ public:
     // exports, admin surfaces that must see the ref object, not the secret).
     std::string GetRaw(const std::string& agentId, const std::string& key) const;
 
+    // Durability witness: the value the backing STORE holds under
+    // (agentId, key), read from the row and never from the cache. Set()
+    // ignores the statement's result and then serves the written value from
+    // its cache, so a refused write is otherwise invisible until the next
+    // restart. Empty when the row is absent or there is no backing store —
+    // a caller that must not act on an unsaved value reads that as "not
+    // saved".
+    std::string ReadPersisted(const std::string& agentId, const std::string& key) const;
+
     // #93 P3a: does this key name look like a credential (the migration
     // heuristic, shared so write-side vaulting and boot sweep agree)?
     static bool IsCredentialKey(const std::string& key);

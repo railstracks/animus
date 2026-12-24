@@ -2515,6 +2515,353 @@ int TestAdminServerAndAgentApi() {
         closeIfOpen(obsFdReplay);
     }
 
+    // ===================================================================
+    // #367: a channel config update merges onto the stored config. The
+    // admin form leaves a blank secret and every key it has no field for
+    // out of its request; a null clears a key.
+    // ===================================================================
+    {
+        struct HttpResult {
+            bool sent;
+            int code;
+            std::string body;
+        };
+        const auto request = [&](const std::string& method, const std::string& path,
+                                 const std::string& jsonBody) {
+            HttpResult r;
+            r.code = 0;
+            r.sent = HttpRequest(config.admin.host, config.admin.port, method, path,
+                                 jsonBody, &r.code, &r.body);
+            return r;
+        };
+        int failCode = 0;
+        std::string failMsg;
+        const auto check = [&](bool ok, int code, const std::string& what) {
+            if (!ok && failCode == 0) {
+                failCode = code;
+                failMsg = what;
+            }
+            return ok;
+        };
+        const std::string::size_type npos = std::string::npos;
+        const std::string a = "/api/v1/channels/merge367a";
+        const std::string b = "/api/v1/channels/merge367b";
+        const std::string createA =
+            R"({"name":"merge367a","type":"nextcloud","enabled":false,"config":{"server_url":"https://cloud.example.test","username":"agent","app_password":"test-only-app-password","notify_calls":"true","stt_url":"http://stt.example.test:8080"}})";
+        // What the admin form sends for a Talk channel when the password
+        // field is left blank: the keys it has fields for, and no password.
+        const std::string formSave =
+            R"({"config":{"agent_id":"","server_url":"https://cloud.example.test","username":"agent","respond_in_dm":"true","respond_in_group_on_mention":"true"}})";
+        const auto has = [&](const HttpResult& r, const std::string& needle) {
+            return r.body.find(needle) != npos;
+        };
+
+        HttpResult r = request("POST", "/api/v1/channels", createA);
+        bool ok = check(r.sent, 3670, "the create request did not complete");
+        ok = ok && check(r.code == 201, 3671,
+                         "create returned " + std::to_string(r.code) + ": " + r.body);
+
+        // 1. A form-shaped save is accepted and keeps what it does not send.
+        r = request("PATCH", a, formSave);
+        ok = ok && check(r.sent, 3672, "the form-shaped update did not complete");
+        ok = ok && check(r.code == 200, 3673,
+                         "a form-shaped update was rejected (before #367 the app password "
+                         "was required again): " + std::to_string(r.code) + " " + r.body);
+        r = request("GET", a, "");
+        ok = ok && check(r.code == 200, 3674,
+                         "read-back after the form-shaped update returned "
+                             + std::to_string(r.code));
+        ok = ok && check(has(r, "\"app_password\":\"***\""), 3675,
+                         "the stored app password was not kept: " + r.body);
+        ok = ok && check(has(r, "\"notify_calls\":\"true\""), 3676,
+                         "notify_calls (set through the API) was dropped: " + r.body);
+        ok = ok && check(has(r, "\"stt_url\":\"http://stt.example.test:8080\""), 3677,
+                         "stt_url (set through the API) was dropped: " + r.body);
+
+        // 2. A sent key overwrites its stored value; the rest stays.
+        r = request("PATCH", a, R"({"config":{"username":"agent2"}})");
+        ok = ok && check(r.sent && r.code == 200, 3678,
+                         "a single-key update returned " + std::to_string(r.code));
+        r = request("GET", a, "");
+        ok = ok && check(has(r, "\"username\":\"agent2\""), 3679,
+                         "the sent key did not overwrite its stored value: " + r.body);
+        ok = ok && check(has(r, "\"notify_calls\":\"true\""), 3680,
+                         "a single-key update dropped another key: " + r.body);
+
+        // 3. A blank or masked secret is unchanged.
+        r = request("PATCH", a, R"({"config":{"app_password":""}})");
+        ok = ok && check(r.sent && r.code == 200, 3681,
+                         "an update with a blank secret returned " + std::to_string(r.code));
+        r = request("PATCH", a, R"({"config":{"app_password":"***"}})");
+        ok = ok && check(r.sent && r.code == 200, 3682,
+                         "an update with a masked secret returned " + std::to_string(r.code));
+        r = request("GET", a, "");
+        ok = ok && check(has(r, "\"app_password\":\"***\""), 3683,
+                         "a blank or masked secret did not keep the stored value: " + r.body);
+
+        // 4. A null removes a key.
+        r = request("PATCH", a, R"({"config":{"notify_calls":null}})");
+        ok = ok && check(r.sent && r.code == 200, 3684,
+                         "an update with a null returned " + std::to_string(r.code));
+        r = request("GET", a, "");
+        ok = ok && check(!has(r, "\"notify_calls\""), 3685,
+                         "a null did not remove the key: " + r.body);
+        ok = ok && check(has(r, "\"stt_url\""), 3686,
+                         "removing one key removed another: " + r.body);
+
+        // 5. A config that is not an object is rejected, not ignored.
+        r = request("PATCH", a, R"({"config":"not-an-object"})");
+        ok = ok && check(r.sent && r.code == 400, 3687,
+                         "a config that is not an object returned "
+                             + std::to_string(r.code));
+
+        // 6. On create, a null member is "not set", not a stored null.
+        r = request("POST", "/api/v1/channels",
+                    R"({"name":"merge367b","type":"nextcloud","enabled":false,"config":{"server_url":"https://cloud.example.test","username":"agent","app_password":"test-only-app-password","notify_calls":null}})");
+        ok = ok && check(r.sent && r.code == 201, 3688,
+                         "create with a null member returned " + std::to_string(r.code)
+                             + ": " + r.body);
+        r = request("GET", b, "");
+        ok = ok && check(r.code == 200 && !has(r, "\"notify_calls\""), 3689,
+                         "a null member was stored on create: " + r.body);
+
+        // 7. A type whose validation does not require the secret. Before
+        // #367 an edit-save on such a type returned 200 and the stored
+        // token was gone.
+        const std::string c = "/api/v1/channels/merge367c";
+        r = request("POST", "/api/v1/channels",
+                    R"({"name":"merge367c","type":"telegram","enabled":false,)"
+                    R"("config":{"api_id":"1","api_hash":"test-only-api-hash",)"
+                    R"("access_token":"test-only-access-token"}})");
+        ok = ok && check(r.sent && r.code == 201, 3690,
+                         "create of a channel whose secret is not required returned "
+                             + std::to_string(r.code) + ": " + r.body);
+        r = request("PATCH", c, R"({"config":{"agent_id":""}})");
+        ok = ok && check(r.sent && r.code == 200, 3691,
+                         "an update that leaves the token out returned "
+                             + std::to_string(r.code) + ": " + r.body);
+        r = request("GET", c, "");
+        ok = ok && check(r.code == 200 && has(r, "\"access_token\":\"***\""), 3692,
+                         "the stored token was dropped by an update that left it "
+                             "out: " + r.body);
+
+        // 8. On create, a config that is not an object is rejected too.
+        r = request("POST", "/api/v1/channels",
+                    R"({"name":"merge367d","type":"nextcloud","enabled":false,)"
+                    R"("config":"not-an-object"})");
+        ok = ok && check(r.sent && r.code == 400, 3693,
+                         "create with a config that is not an object returned "
+                             + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(has(r, "config must be an object"), 3694,
+                         "the rejection does not say what is wrong: " + r.body);
+
+        // Clean up whatever was created.
+        request("DELETE", a, "");
+        request("DELETE", b, "");
+        request("DELETE", c, "");
+
+        if (!ok) {
+            kernel.Stop();
+            return Fail(failCode, "#367 channel config update: " + failMsg);
+        }
+    }
+
+#ifdef ANIMUS_WITH_CALLS
+    // ===================================================================
+    // #361: the calls channel's relay secrets — turn_password and
+    // internal_secret — are masked by the admin GET like every other
+    // credential. turn_user is an identifier and stays in clear.
+    // ===================================================================
+    {
+        struct HttpResult {
+            bool sent;
+            int code;
+            std::string body;
+        };
+        const auto request = [&](const std::string& method, const std::string& path,
+                                 const std::string& jsonBody) {
+            HttpResult r;
+            r.code = 0;
+            r.sent = HttpRequest(config.admin.host, config.admin.port, method, path,
+                                 jsonBody, &r.code, &r.body);
+            return r;
+        };
+        const auto has = [](const HttpResult& r, const std::string& needle) {
+            return r.body.find(needle) != std::string::npos;
+        };
+        int failCode = 0;
+        std::string failMsg;
+        const auto check = [&](bool ok, int code, const std::string& what) {
+            if (!ok && failCode == 0) {
+                failCode = code;
+                failMsg = what;
+            }
+            return ok;
+        };
+        const std::string path = "/api/v1/channels/relay361";
+        const std::string create =
+            R"({"name":"relay361","type":"calls","enabled":false,"config":{"nextcloud_url":"https://cloud.example.test","username":"seat","app_password":"test-only-app-password","turn_server":"turn.example.test","turn_user":"tuser","turn_password":"test-only-turn-password","internal_secret":"test-only-internal-secret"}})";
+
+        HttpResult r = request("POST", "/api/v1/channels", create);
+        bool ok = check(r.sent, 3610, "the create request did not complete");
+        ok = ok && check(r.code == 201, 3611,
+                         "create returned " + std::to_string(r.code) + ": " + r.body);
+        r = request("GET", path, "");
+        ok = ok && check(r.sent && r.code == 200, 3612,
+                         "GET returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(has(r, "\"turn_password\":\"***\""), 3613,
+                         "turn_password is not masked: " + r.body);
+        ok = ok && check(has(r, "\"internal_secret\":\"***\""), 3614,
+                         "internal_secret is not masked: " + r.body);
+        ok = ok && check(has(r, "\"turn_user\":\"tuser\""), 3615,
+                         "turn_user is an identifier and must stay in clear: " + r.body);
+        ok = ok && check(!has(r, "test-only-turn-password"), 3616,
+                         "the TURN password is in the response in clear: " + r.body);
+        ok = ok && check(!has(r, "test-only-internal-secret"), 3617,
+                         "the internal secret is in the response in clear: " + r.body);
+        ok = ok && check(has(r, "\"app_password\":\"***\""), 3618,
+                         "app_password is still masked: " + r.body);
+
+        request("DELETE", path, "");
+        if (!ok) {
+            kernel.Stop();
+            return Fail(failCode, "#361 relay secrets in the admin GET: " + failMsg);
+        }
+    }
+#endif
+
+    // ===================================================================
+    // The admin GET masks every key the config-update rule names
+    // (channel_detail::IsMaskedChannelSecret). The GET used to keep a
+    // second, hand-copied list and had drifted: client_secret and
+    // refresh_token were read as "unchanged" when a PATCH sent them back
+    // masked, yet the GET returned them in clear. Non-secret keys stay in
+    // clear.
+    // ===================================================================
+    {
+        struct HttpResult {
+            bool sent;
+            int code;
+            std::string body;
+        };
+        const auto request = [&](const std::string& method, const std::string& path,
+                                 const std::string& jsonBody) {
+            HttpResult r;
+            r.code = 0;
+            r.sent = HttpRequest(config.admin.host, config.admin.port, method, path,
+                                 jsonBody, &r.code, &r.body);
+            return r;
+        };
+        const auto has = [](const HttpResult& r, const std::string& needle) {
+            return r.body.find(needle) != std::string::npos;
+        };
+        int failCode = 0;
+        std::string failMsg;
+        const auto check = [&](bool ok, int code, const std::string& what) {
+            if (!ok && failCode == 0) {
+                failCode = code;
+                failMsg = what;
+            }
+            return ok;
+        };
+        const std::string path = "/api/v1/channels/maskset";
+        const std::string create =
+            R"({"name":"maskset","type":"telegram","enabled":false,"config":{"bot_token":"test-only-bot-token","client_secret":"test-only-client-secret","refresh_token":"test-only-refresh-token","allowed_chats":"12345"}})";
+
+        HttpResult r = request("POST", "/api/v1/channels", create);
+        bool ok = check(r.sent, 3620, "the create request did not complete");
+        ok = ok && check(r.code == 201, 3621,
+                         "create returned " + std::to_string(r.code) + ": " + r.body);
+        r = request("GET", path, "");
+        ok = ok && check(r.sent && r.code == 200, 3622,
+                         "GET returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(has(r, "\"client_secret\":\"***\""), 3623,
+                         "client_secret is not masked: " + r.body);
+        ok = ok && check(has(r, "\"refresh_token\":\"***\""), 3624,
+                         "refresh_token is not masked: " + r.body);
+        ok = ok && check(has(r, "\"bot_token\":\"***\""), 3625,
+                         "bot_token is no longer masked: " + r.body);
+        ok = ok && check(has(r, "\"allowed_chats\":\"12345\""), 3626,
+                         "a non-secret key must stay in clear: " + r.body);
+        ok = ok && check(!has(r, "test-only-client-secret"), 3627,
+                         "the client secret is in the response in clear: " + r.body);
+        ok = ok && check(!has(r, "test-only-refresh-token"), 3628,
+                         "the refresh token is in the response in clear: " + r.body);
+
+        // The list route builds each item the same way.
+        r = request("GET", "/api/v1/channels", "");
+        ok = ok && check(r.sent && r.code == 200, 3629,
+                         "list returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(!has(r, "test-only-client-secret"), 3630,
+                         "the list returns the client secret in clear: " + r.body);
+        ok = ok && check(has(r, "\"client_secret\":\"***\"") && has(r, "\"refresh_token\":\"***\""),
+                         3631, "the list does not show both keys masked: " + r.body);
+
+        // Three more keys the credential scrub vaults and the load-time
+        // merge-back returns to this config in clear, each on a channel of
+        // its own type: app_token (the Slack app-level token) and the Bluesky
+        // session tokens access_jwt and refresh_jwt.
+        const std::string slackPath = "/api/v1/channels/maskslack";
+        const std::string bskyPath = "/api/v1/channels/maskbsky";
+        r = request("POST", "/api/v1/channels",
+                    R"({"name":"maskslack","type":"slack","enabled":false,)"
+                    R"("config":{"app_token":"test-only-app-token",)"
+                    R"("bot_user_id":"U0TESTUSER"}})");
+        ok = ok && check(r.sent, 3632, "the Slack create request did not complete");
+        ok = ok && check(r.code == 201, 3633,
+                         "create returned " + std::to_string(r.code) + ": " + r.body);
+        r = request("GET", slackPath, "");
+        ok = ok && check(r.sent && r.code == 200, 3634,
+                         "GET returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(has(r, "\"app_token\":\"***\""), 3635,
+                         "app_token is not masked: " + r.body);
+        ok = ok && check(!has(r, "test-only-app-token"), 3636,
+                         "the app token is in the response in clear: " + r.body);
+        ok = ok && check(has(r, "\"bot_user_id\":\"U0TESTUSER\""), 3637,
+                         "a non-secret key must stay in clear: " + r.body);
+
+        r = request("POST", "/api/v1/channels",
+                    R"({"name":"maskbsky","type":"bluesky","enabled":false,)"
+                    R"("config":{"handle":"test.invalid","app_password":"test-only-app-password",)"
+                    R"("access_jwt":"test-only-access-jwt","refresh_jwt":"test-only-refresh-jwt"}})");
+        ok = ok && check(r.sent, 3638, "the Bluesky create request did not complete");
+        ok = ok && check(r.code == 201, 3639,
+                         "create returned " + std::to_string(r.code) + ": " + r.body);
+        r = request("GET", bskyPath, "");
+        ok = ok && check(r.sent && r.code == 200, 3640,
+                         "GET returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(has(r, "\"access_jwt\":\"***\""), 3641,
+                         "access_jwt is not masked: " + r.body);
+        ok = ok && check(has(r, "\"refresh_jwt\":\"***\""), 3642,
+                         "refresh_jwt is not masked: " + r.body);
+        ok = ok && check(has(r, "\"app_password\":\"***\""), 3643,
+                         "app_password is no longer masked: " + r.body);
+        ok = ok && check(has(r, "\"handle\":\"test.invalid\""), 3644,
+                         "the handle must stay in clear: " + r.body);
+        ok = ok && check(!has(r, "test-only-access-jwt") && !has(r, "test-only-refresh-jwt")
+                             && !has(r, "test-only-app-password"),
+                         3645, "a Bluesky secret is in the response in clear: " + r.body);
+
+        // The list route shows all three the same way.
+        r = request("GET", "/api/v1/channels", "");
+        ok = ok && check(r.sent && r.code == 200, 3646,
+                         "list returned " + std::to_string(r.code) + ": " + r.body);
+        ok = ok && check(has(r, "\"app_token\":\"***\"") && has(r, "\"access_jwt\":\"***\"")
+                             && has(r, "\"refresh_jwt\":\"***\""),
+                         3647, "the list does not show all three keys masked: " + r.body);
+        ok = ok && check(!has(r, "test-only-app-token") && !has(r, "test-only-access-jwt")
+                             && !has(r, "test-only-refresh-jwt"),
+                         3648, "the list returns one of the three in clear: " + r.body);
+
+        request("DELETE", slackPath, "");
+        request("DELETE", bskyPath, "");
+        request("DELETE", path, "");
+        if (!ok) {
+            kernel.Stop();
+            return Fail(failCode, "admin GET masks every secret the update rule names: " + failMsg);
+        }
+    }
+
     kernel.Stop();
 
     if (!std::filesystem::exists(cfgPath)) {

@@ -4,7 +4,9 @@
 // GET    /api/v1/channels                     — list channels
 // POST   /api/v1/channels                     — create channel
 // GET    /api/v1/channels/{name}              — get channel detail
-// PATCH  /api/v1/channels/{name}              — update channel config
+// PATCH  /api/v1/channels/{name}              — update channel config (merge:
+//                                              a key left out is kept, null
+//                                              removes a key)
 // DELETE /api/v1/channels/{name}              — delete channel
 // POST   /api/v1/channels/{name}/enable       — enable channel
 // POST   /api/v1/channels/{name}/disable      — disable channel
@@ -20,13 +22,20 @@
             item["connected"] = connected;
             item["last_event_unix_ms"] = Json::UInt64(state.lastEventUnixMs);
 
-            // Config — mask sensitive fields
+            // Config — mask sensitive fields. The GET and the config update
+            // share one list (channel_detail::IsMaskedChannelSecret): every
+            // key an update reads as "unchanged" when it comes back blank or
+            // as "***" is masked here. A second, hand-copied list is how
+            // client_secret and refresh_token were returned in clear.
             Json::Value config = state.config;
-            if (config.isMember("access_token") && !config["access_token"].asString().empty()) config["access_token"] = "***";
-            if (config.isMember("app_password") && !config["app_password"].asString().empty()) config["app_password"] = "***";
-            if (config.isMember("server_password") && !config["server_password"].asString().empty()) config["server_password"] = "***";
-            if (config.isMember("api_key") && !config["api_key"].asString().empty()) config["api_key"] = "***";
-            if (config.isMember("bot_token") && !config["bot_token"].asString().empty()) config["bot_token"] = "***";
+            if (config.isObject()) {
+                for (const auto& key : config.getMemberNames()) {
+                    if (channel_detail::IsMaskedChannelSecret(key) && config[key].isString()
+                        && !config[key].asString().empty()) {
+                        config[key] = "***";
+                    }
+                }
+            }
             item["config"] = config;
 
             // Identity display
@@ -127,6 +136,13 @@
                 state.enabled = body.get("enabled", true).asBool();
                 state.config = body.get("config", Json::objectValue);
                 if (state.config.isNull()) state.config = Json::objectValue;
+                if (!state.config.isObject()) {
+                    SendJsonError(callback, "config must be an object",
+                        drogon::k400BadRequest);
+                    return;
+                }
+                // #367: the form sends null for a field the user left empty.
+                state.config = channel_detail::WithoutNullMembers(state.config);
 
                 std::string error;
                 if (!server->m_channelManager->CreateChannel(state, &error)) {
@@ -201,21 +217,21 @@
 
                 Json::Value config = body.get("config", Json::objectValue);
                 if (config.isNull()) config = Json::objectValue;
-
-                // Restore masked secrets
-                for (const auto& key : {"access_token", "app_password", "server_password", "client_secret", "refresh_token", "api_key", "bot_token"}) {
-                    if (config.isMember(key) && config[key].isString()) {
-                        std::string val = config[key].asString();
-                        if (val.empty() || val == "***") {
-                            if (existing->config.isMember(key)) {
-                                config[key] = existing->config[key];
-                            }
-                        }
-                    }
+                if (!config.isObject()) {
+                    SendJsonError(callback, "config must be an object",
+                        drogon::k400BadRequest);
+                    return;
                 }
 
+                // #367: the stored config is the base and the request is
+                // applied on top of it. A key the request leaves out keeps
+                // its stored value, a blank or masked secret is unchanged,
+                // and a null removes the key.
+                const Json::Value merged =
+                    channel_detail::MergeChannelConfigUpdate(existing->config, config);
+
                 std::string error;
-                if (!server->m_channelManager->UpdateChannelConfig(name, config, &error)) {
+                if (!server->m_channelManager->UpdateChannelConfig(name, merged, &error)) {
                     SendJsonError(callback, error, drogon::k400BadRequest);
                     return;
                 }

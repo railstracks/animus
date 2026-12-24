@@ -222,6 +222,10 @@ static const std::vector<std::string>& ChannelCredentialKeys() {
         "instance_url", "poll_interval",
         // Nextcloud Talk
         "server_url", "username",
+        // Calls: relay secrets (#361). Credential-shaped, so the scrub
+        // strips them from the config row; with no mirror row they were
+        // typed, then gone at the next reload.
+        "turn_password", "internal_secret",
     };
     return keys;
 }
@@ -538,6 +542,8 @@ std::string ChannelManager::GetWhatsAppQrUrl(const std::string& name) const {
 }
 
 void ChannelManager::SendAction(const ReplyTarget& target, const std::string& text) {
+    // #328: actions reach the channel too — count as sends for the epoch.
+    m_sendEpoch.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(m_adaptersMutex);
     auto it = m_adapters.find(target.channel_name);
     if (it != m_adapters.end()) {
@@ -577,7 +583,124 @@ bool ChannelManager::PartChannel(const ReplyTarget& target, const std::string& r
     return it->second->PartChannel(target, reason);
 }
 
+// ============================================================================
+// Calls lane (#336) — verb delegation
+// ============================================================================
+bool ChannelManager::JoinCall(const std::string& channelName,
+                              const std::string& roomToken,
+                              std::string* error) {
+    // Resolve under the lock, join OUTSIDE it: JoinCall performs
+    // synchronous network work (OCS + REST + WS, bounded 15s) and must
+    // not block every adapter operation meanwhile. The raw pointer is
+    // safe for the manager's lifetime: adapters are destroyed only in
+    // Stop()/Shutdown, which cannot run concurrently with a tool call.
+    IChannelAdapter* adapter = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_adaptersMutex);
+        auto it = m_adapters.find(channelName);
+        if (it == m_adapters.end()) {
+            if (error) *error = "channel not found: " + channelName;
+            return false;
+        }
+        if (m_adapterTypes[channelName] != "calls") {
+            if (error) *error = "not a calls channel: " + channelName;
+            return false;
+        }
+        adapter = it->second.get();
+    }
+    return adapter->JoinCall(roomToken, error);
+}
+
+bool ChannelManager::SayCall(const std::string& channelName,
+                             const std::string& text,
+                             std::string* error) {
+    // Resolve under the lock, speak OUTSIDE it — as JoinCall does. SayCall
+    // blocks for the publisher to come up (bounded 20 s), one TTS request
+    // and the paced playback of the phrase; under this mutex that would
+    // stall every adapter send. The raw pointer is safe for the manager's
+    // lifetime: adapters are destroyed only in Stop()/Shutdown, which
+    // cannot run concurrently with a tool call.
+    IChannelAdapter* adapter = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_adaptersMutex);
+        auto it = m_adapters.find(channelName);
+        if (it == m_adapters.end()) {
+            if (error) *error = "channel not found: " + channelName;
+            return false;
+        }
+        if (m_adapterTypes[channelName] != "calls") {
+            if (error) *error = "not a calls channel: " + channelName;
+            return false;
+        }
+        adapter = it->second.get();
+    }
+    return adapter->SayCall(text, error);
+}
+
+bool ChannelManager::LeaveCall(const std::string& channelName,
+                               std::string* error) {
+    // Resolve under the lock, leave OUTSIDE it - as JoinCall does. Since
+    // the leave-time flush, LeaveCall does synchronous network work: one
+    // STT request per publisher with an open segment (up to 30 s each),
+    // then a dispatch that can wait on the provider throttle. Under this
+    // mutex that stalled every adapter send, and deadlocked outright
+    // with a chain that held the throttle slot and then sent to a
+    // channel (a send needs this mutex). The raw pointer is safe for the
+    // manager's lifetime: adapters are destroyed only in Stop()/
+    // Shutdown, which cannot run concurrently with a tool call.
+    IChannelAdapter* adapter = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_adaptersMutex);
+        auto it = m_adapters.find(channelName);
+        if (it == m_adapters.end()) {
+            if (error) *error = "channel not found: " + channelName;
+            return false;
+        }
+        adapter = it->second.get();
+    }
+    return adapter->LeaveCall(error);
+}
+
+Json::Value ChannelManager::CallStatus(const std::string& channelName) const {
+    std::lock_guard<std::mutex> lock(m_adaptersMutex);
+    auto it = m_adapters.find(channelName);
+    if (it == m_adapters.end()) return Json::Value(Json::objectValue);
+    return it->second->CallStatus();
+}
+
+// ============================================================================
+// #328 — delivery resolution: tool-submission is the channel default
+// ============================================================================
+bool ChannelManager::ResolveAutoDelivery(const std::string& channelName,
+                                         const std::string& metadata) const {
+    // Adapter dispatch metadata wins ("auto" | "tool").
+    {
+        Json::Value meta;
+        Json::CharReaderBuilder rb;
+        std::unique_ptr<Json::CharReader> reader(rb.newCharReader());
+        std::string errs;
+        if (reader->parse(metadata.data(), metadata.data() + metadata.size(),
+                          &meta, &errs)
+                && meta.isObject()) {
+            const std::string d = meta.get("delivery", "").asString();
+            if (d == "auto") return true;
+            if (d == "tool") return false;
+        }
+    }
+    // Per-channel migration pin (delivery_mode:"auto") — legacy behavior.
+    auto ch = GetChannel(channelName);
+    if (ch && ch->config.get("delivery_mode", "").asString() == "auto") {
+        return true;
+    }
+    // #328 default: tool-submission — text bodies never auto-return.
+    return false;
+}
+
 void ChannelManager::SendReply(const ReplyTarget& target, const std::string& text) {
+    // #328: every outbound send advances the epoch — the dispatch lane's
+    // fail-loud check uses it to detect tool-delivery chains that ended
+    // without any send.
+    m_sendEpoch.fetch_add(1, std::memory_order_relaxed);
     // --- Adapter-based dispatch ---
     // For connectors migrated to IChannelAdapter, delegate directly.
     {
@@ -870,7 +993,8 @@ void ChannelManager::StartChannel(const ChannelState& state) {
     // Discord and WhatsApp still use the legacy poller path (deep coupling).
     if (state.type == "irc" || state.type == "telegram" || state.type == "vk" ||
         state.type == "email" || state.type == "slack" ||
-        state.type == "nextcloud" || state.type == "moltbook") {
+        state.type == "nextcloud" || state.type == "moltbook" ||
+        state.type == "calls") {
 
         // Ensure channel context is initialized
         if (!m_channelCtx) {
@@ -904,6 +1028,10 @@ void ChannelManager::StartChannel(const ChannelState& state) {
             adapter = std::make_unique<NextcloudAdapter>(*m_channelCtx);
         } else if (state.type == "moltbook") {
             adapter = std::make_unique<MoltbookAdapter>(*m_channelCtx);
+#ifdef ANIMUS_WITH_CALLS
+        } else if (state.type == "calls") {
+            adapter = std::make_unique<CallAdapter>(*m_channelCtx);
+#endif
         }
 
         if (adapter && adapter->Start(state, &err)) {
@@ -1250,6 +1378,39 @@ bool ChannelManager::ValidateConfig(const std::string& type,
             if (error) *error = "Nextcloud app password is required";
             return false;
         }
+        // A2 allowlist: unknown keys fail loudly - a typo'd key that rides
+        // the config row doing nothing is the bug class this prevents.
+        // Adapter-read set + framework keys (agent_id injected at creation,
+        // poll_interval read by the base poller).
+        static const std::set<std::string> kNextcloudKeys = {
+            "server_url", "username", "app_password", "watch_tokens",
+            "respond_in_dm", "respond_in_group_on_mention",
+            "group_mention_trigger", "agent_id", "poll_interval", "stt_url",
+            "delivery_mode",  // #328 framework-read key
+            // #337-notify: opt-in call lifecycle notices — call_started /
+            // call_ended / call_ended_everyone in watched rooms are
+            // forwarded to the agent (default false).
+            "notify_calls",
+            // Ticket 114 queueing knobs: framework-read per-arrival
+            // (AgentKernel/MessageQueue); the admin UI writes them on
+            // every channel save, so the allowlist must accept them.
+            "min_response_interval", "aggregation_window_ms",
+            "allow_interjection"};
+        for (const auto& key : config.getMemberNames()) {
+            if (!kNextcloudKeys.count(key)) {
+                if (error) *error = "Unknown nextcloud channel config key: " + key;
+                return false;
+            }
+        }
+    } else if (type == "calls") {
+#ifdef ANIMUS_WITH_CALLS
+        // Adapter-owned key set (A2 allowlist discipline: unknown keys
+        // fail loudly) — the shape check lives with the adapter.
+        return CallAdapter::ValidateConfigShape(config, error);
+#else
+        if (error) *error = "calls support not compiled into this build";
+        return false;
+#endif
     }
     return true;
 }

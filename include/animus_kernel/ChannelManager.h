@@ -144,6 +144,21 @@ public:
     // --- Channel CRUD ---
     std::vector<ChannelState> ListChannels() const;
     std::optional<ChannelState> GetChannel(const std::string& name) const;
+    // #328: delivery resolution for channel dispatch — tool-submission vs
+    // auto-delivery. Non-webchat channels are tool-submission by default:
+    // the chain's text body never auto-returns to the channel; replies ride
+    // explicit channel tool calls. Per-channel delivery_mode:"auto" pins the
+    // legacy auto behavior during seat migration; adapter dispatch metadata
+    // overrides both ("auto" | "tool"). Precedence: metadata > config > default.
+    bool ResolveAutoDelivery(const std::string& channelName,
+                             const std::string& metadata) const;
+
+    // #328: monotonic send epoch — every outbound channel send advances it.
+    // The dispatch lane snapshots it around the chain to fail loud when a
+    // tool-delivery chain ends without any send (silent no-reply).
+    std::uint64_t SendEpoch() const {
+        return m_sendEpoch.load(std::memory_order_relaxed);
+    }
     bool CreateChannel(const ChannelState& state, std::string* error);
     bool UpdateChannelConfig(const std::string& name,
                              const Json::Value& config,
@@ -178,6 +193,25 @@ public:
     // target / no connection) — callers surface that to the agent.
     bool JoinChannel(const ReplyTarget& target, const std::string& key);
     bool PartChannel(const ReplyTarget& target, const std::string& reason);
+
+    // --- Calls lane (#336): verb delegation to the calls adapter ---
+    /// Join a room call on the named calls channel. False + *error when
+    /// the channel is not a calls adapter or the join fails.
+    bool JoinCall(const std::string& channelName, const std::string& roomToken,
+                  std::string* error);
+    /// #338: speak `text` into the live call on the named calls channel
+    /// (text-to-speech, published to the room). Blocks for the publisher
+    /// (up to ~20 s), the synthesis and the playback of the phrase; one
+    /// phrase at a time, none queued. False + *error when nothing was
+    /// said — a phrase that was not fully spoken is never reported as
+    /// spoken.
+    bool SayCall(const std::string& channelName, const std::string& text,
+                 std::string* error);
+    /// Leave the live call on the named calls channel.
+    bool LeaveCall(const std::string& channelName, std::string* error);
+    /// Live call truth (JSON) for the named calls channel; empty object
+    /// when the channel is not a calls adapter.
+    Json::Value CallStatus(const std::string& channelName) const;
 
     // --- Migration ---
     // Migrate from legacy interfaces.json + social.* keys
@@ -308,6 +342,7 @@ private:
         ChannelState state;
     };
     std::mutex m_restartMutex;
+    mutable std::atomic<std::uint64_t> m_sendEpoch{0};  // #328
     std::vector<PendingRestart> m_pendingRestarts;
     std::atomic<bool> m_restartThreadRunning{false};
     void EnqueueRestart(const std::string& name, const ChannelState& state);

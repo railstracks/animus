@@ -162,6 +162,80 @@ if(ANIMUS_DROGON_TARGET STREQUAL "")
 endif()
 
 # ============================================================================
+# Calls lane (Tier 1) — WebRTC media, Opus codec, WebRTC VAD
+# ============================================================================
+# docs/design/calls-tier1.md, ticket sketch #1: dependencies land first,
+# the adapter follows. Signaling rides drogon's WebSocketClient, so
+# libdatachannel's own WebSocket stays off. Its SCTP (data channels)
+# cannot be left out: v0.24.6's CMake has no such option (the NO_SCTP
+# once set here was read by nothing). Since #338 the publisher carries
+# a data channel, so that its offer has a data section; the lane still
+# sends audio media only (DTLS-SRTP + ICE via libnice), nothing on the
+# channel. libdatachannel
+# uses the OpenSSL backend (already a kernel dependency; no second TLS
+# stack). fvad is the standalone extraction of the WebRTC C VAD whose
+# behavior the Phase 0 leg-3 reference validated (aggressiveness 2 default).
+# ARM note: fvad's extracted subset is plain C (no NEON sources); opus
+# intrinsics and libjuice build on armhf — no cross-build blocker known.
+
+option(ANIMUS_WITH_CALLS "Enable calls-lane dependencies (libdatachannel, opus, libfvad)" ON)
+
+if(ANIMUS_WITH_CALLS)
+  include(FetchContent)
+
+  set(NO_WEBSOCKET ON CACHE BOOL "" FORCE)
+  set(NO_EXAMPLES ON CACHE BOOL "" FORCE)
+  set(NO_TESTS ON CACHE BOOL "" FORCE)
+  # ICE via libnice, not libjuice: the steadyfort media leg needs
+  # TURN-over-TCP — the Swarm's UDP ingress NAT drops relayed return
+  # traffic from non-allocation addresses, and libjuice cannot do TCP
+  # relays (live-gate runs 11-12, Nov 23 2026). libnice requires system
+  # libnice-dev (glib/gnutls), unlike the vendored libjuice.
+  set(USE_NICE ON CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    libdatachannel
+    GIT_REPOSITORY https://github.com/paullouisageneau/libdatachannel.git
+    GIT_TAG v0.24.6
+    GIT_SHALLOW TRUE
+  )
+  FetchContent_MakeAvailable(libdatachannel)
+
+  set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
+  set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+  set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+  set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+  set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    opus
+    GIT_REPOSITORY https://github.com/xiph/opus.git
+    GIT_TAG v1.5.2
+    GIT_SHALLOW TRUE
+  )
+  FetchContent_MakeAvailable(opus)
+
+  # Upstream has no usable release tag on the current layout; pin the
+  # master commit (project version 1.0.1 on that tree).
+  FetchContent_Declare(
+    fvad
+    GIT_REPOSITORY https://github.com/dpirch/libfvad.git
+    GIT_TAG 532ab666c20d3cfda38bca63abbb0f152706c369
+    GIT_SHALLOW TRUE
+  )
+  FetchContent_MakeAvailable(fvad)
+endif()
+
+if(ANIMUS_WITH_CALLS)
+  set(ANIMUS_CALLS_SOURCES
+    src/kernel/calls/SignalingClient.cpp
+    src/kernel/channel/CallAdapter.cpp
+    src/kernel/calls/AudioInPipeline.cpp
+    src/kernel/calls/AudioOutPipeline.cpp
+  )
+else()
+  set(ANIMUS_CALLS_SOURCES "")
+endif()
+
+# ============================================================================
 # Admin UI Embedding
 # ============================================================================
 
@@ -294,6 +368,7 @@ endif()
 add_library(animus_kernel
   ${ANIMUS_ADMIN_UI_RESOURCE_SOURCE}
   ${ANIMUS_TEMPLATES_RESOURCE_SOURCE}
+  ${ANIMUS_CALLS_SOURCES}
   src/core/Jobs.cpp
   src/kernel/admin/AdminServer.cpp
   src/kernel/admin/AdminServerRoutes.cpp
@@ -311,6 +386,8 @@ add_library(animus_kernel
   src/kernel/interfaces/IrcInterface.cpp
   src/kernel/AgentKernel.cpp
   src/kernel/AgentArchive.cpp
+  src/kernel/ActiveLoop.cpp
+  src/kernel/ActiveRuntime.cpp
   src/kernel/data/SqliteDataStore.cpp
   src/kernel/data/PgDataStore.cpp  # always compiled (unconditional include)
   src/kernel/data/SchemaHelpers.cpp
@@ -321,6 +398,8 @@ add_library(animus_kernel
   src/kernel/tools/NodeTool.cpp
   src/kernel/NodeManager.cpp
   src/kernel/NodeDaemon.cpp
+  src/kernel/CortexManager.cpp
+  src/kernel/tools/CortexTool.cpp
   src/kernel/EmbeddingService.cpp
   src/kernel/memory/MemorySearch.cpp
   src/kernel/ontology/OntologyStore.cpp
@@ -341,6 +420,7 @@ add_library(animus_kernel
   src/kernel/session/Session.cpp
   src/kernel/session/SessionManager.cpp
   src/kernel/chain/PromptAssembler.cpp
+  src/kernel/chain/ToolCallSanitizer.cpp
   src/kernel/chain/ChainRunner.cpp
   src/kernel/chain/ToolSchemaService.cpp
   src/kernel/chain/ToolExecutionService.cpp
@@ -481,6 +561,59 @@ target_include_directories(animus_kernel PRIVATE
 
 target_link_libraries(animus_kernel PUBLIC animus_sdk jsoncpp_lib)
 target_link_libraries(animus_kernel PRIVATE ${ANIMUS_DROGON_TARGET})
+
+# Calls lane (#336): CallAdapter + its ChannelAdapters.h guard ride this
+# PUBLIC define — test targets including the header see the same surface
+# as the kernel build (option ANIMUS_WITH_CALLS).
+if(ANIMUS_WITH_CALLS)
+  target_compile_definitions(animus_kernel PUBLIC ANIMUS_WITH_CALLS)
+  # #337 media wiring: CallAdapter uses libdatachannel (peer connections,
+  # tracks), opus (decode), fvad (VAD seam impl).
+  target_link_libraries(animus_kernel PRIVATE datachannel opus fvad)
+endif()
+
+# Live signaling probe (tools/calls_probe.cpp) — operational gate tool,
+# not a test suite: drives the kernel's SignalingClient against a real
+# standalone-signaling server (#335 live solo-join + mid-connection
+# resume). Secrets arrive via --secret-file / env, never argv. Links the
+# protocol layer directly (drogon/jsoncpp/OpenSSL); no kernel-lib link.
+if(ANIMUS_WITH_CALLS)
+  find_package(OpenSSL REQUIRED)
+  add_executable(animus_calls_probe
+    tools/calls_probe.cpp
+    src/kernel/calls/SignalingClient.cpp
+  )
+  target_link_libraries(animus_calls_probe PRIVATE
+    jsoncpp_lib OpenSSL::Crypto ${ANIMUS_DROGON_TARGET})
+  target_include_directories(animus_calls_probe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${JSONCPP_INCLUDE_DIRS}
+  )
+  set_target_properties(animus_calls_probe PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+  )
+
+  # #336/#337 live media gate (tools/calls_media_probe.cpp): drives the
+  # FULL CallAdapter — OCS seat auth, REST pre-join, signaling, per-
+  # publisher WebRTC, Opus decode, VAD, STT, utterance dispatch — against
+  # a real deployment. Acceptance: speaker-attributed utterance events
+  # while a human speaks on the other seat. Config (secrets) via
+  # --config file, never argv. Unlike calls_probe (protocol-layer only),
+  # links the kernel library.
+  add_executable(animus_calls_media_probe
+    tools/calls_media_probe.cpp
+  )
+  target_link_libraries(animus_calls_media_probe PRIVATE
+    animus_kernel jsoncpp_lib)
+  target_include_directories(animus_calls_media_probe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${JSONCPP_INCLUDE_DIRS}
+  )
+  set_target_properties(animus_calls_media_probe PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+  )
+endif()
 
 if(NOT ANIMUS_USE_SYSTEM_DROGON)
   # Whole-archive: a static archive linked into a shared library only pulls
@@ -801,6 +934,175 @@ if(ANIMUS_BUILD_TESTS)
     )
     add_test(NAME ChannelContextStoreTests COMMAND animus_channel_context_store_tests)
 
+    # Calls-lane dependency probe (ticket sketch #1): proves libdatachannel,
+    # opus, and fvad resolve, link, and behave on every platform we build.
+    if(ANIMUS_WITH_CALLS)
+      add_executable(animus_call_deps_tests
+        tests/CallDepsTests.cpp
+      )
+      target_link_libraries(animus_call_deps_tests PRIVATE datachannel opus fvad)
+      set_target_properties(animus_call_deps_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+      )
+      add_test(NAME CallDepsTests COMMAND animus_call_deps_tests)
+
+      add_executable(animus_signaling_client_tests
+        tests/SignalingClientTests.cpp
+        src/kernel/calls/SignalingClient.cpp
+      )
+      find_package(OpenSSL REQUIRED)
+      target_link_libraries(animus_signaling_client_tests PRIVATE
+        animus_kernel jsoncpp_lib OpenSSL::Crypto ${ANIMUS_DROGON_TARGET})
+      target_include_directories(animus_signaling_client_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${JSONCPP_INCLUDE_DIRS}
+      )
+      set_target_properties(animus_signaling_client_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+      )
+      add_test(NAME SignalingClientTests COMMAND animus_signaling_client_tests)
+
+      # #336: offline unit gates for the call adapter (policy + config
+      # shape + verb error paths; live verbs ride the calls probe).
+      add_executable(animus_call_adapter_tests
+        tests/CallAdapterTests.cpp
+      )
+      target_link_libraries(animus_call_adapter_tests PRIVATE
+        animus_kernel jsoncpp_lib)
+      target_include_directories(animus_call_adapter_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${JSONCPP_INCLUDE_DIRS}
+      )
+      set_target_properties(animus_call_adapter_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+      )
+      add_test(NAME CallAdapterTests COMMAND animus_call_adapter_tests)
+
+      # #360: the public-lane (hello-v2) call join against loopback fakes
+      # — a tiny Talk OCS server and a hand-rolled signaling WebSocket.
+      # The real HttpClient + SignalingClient run, so the wire is what is
+      # asserted: request order, where the Cookie header is and is not,
+      # flags, Basic auth, and the teardown after a refused call join.
+      add_executable(animus_call_adapter_join_tests
+        tests/CallAdapterJoinTests.cpp
+      )
+      find_package(OpenSSL REQUIRED)
+      # #387: one scenario answers the seat's publisher offer with a peer
+      # connection of its own, playing the media server.
+      target_link_libraries(animus_call_adapter_join_tests PRIVATE
+        animus_kernel jsoncpp_lib OpenSSL::Crypto datachannel)
+      target_include_directories(animus_call_adapter_join_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${JSONCPP_INCLUDE_DIRS}
+      )
+      set_target_properties(animus_call_adapter_join_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+      )
+      add_test(NAME CallAdapterJoinTests COMMAND animus_call_adapter_join_tests)
+
+      # 2026-12-04 email poll-fallback replay incident: adapter-level gates
+      # through the REAL EmailAdapter and a REAL AgentConfigStore against a
+      # loopback fake mail server (listing, single-message and inbox
+      # endpoints, plus a scriptable websocket). A persisted cursor, advanced
+      # and saved before every dispatch on both transports, is what keeps a
+      # poll pass from dispatching anything already accounted: own sent mail
+      # never, the inbox's existing mail never, nothing twice.
+      add_executable(animus_email_poll_fallback_tests
+        tests/EmailPollFallbackTests.cpp
+      )
+      find_package(OpenSSL REQUIRED)
+      target_link_libraries(animus_email_poll_fallback_tests PRIVATE
+        animus_kernel jsoncpp_lib OpenSSL::Crypto)
+      target_include_directories(animus_email_poll_fallback_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${JSONCPP_INCLUDE_DIRS}
+      )
+      set_target_properties(animus_email_poll_fallback_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+      )
+      add_test(NAME EmailPollFallbackTests COMMAND animus_email_poll_fallback_tests)
+
+      # #337: audio-in pipeline offline gates (pure helpers, segmentation
+      # state machine, junk filters — deterministic VAD/STT stubs).
+      add_executable(animus_audio_in_pipeline_tests
+        tests/AudioInPipelineTests.cpp
+        src/kernel/calls/AudioInPipeline.cpp
+      )
+      target_link_libraries(animus_audio_in_pipeline_tests PRIVATE
+        animus_kernel jsoncpp_lib)
+      target_include_directories(animus_audio_in_pipeline_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${JSONCPP_INCLUDE_DIRS}
+      )
+      set_target_properties(animus_audio_in_pipeline_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+      )
+      add_test(NAME AudioInPipelineTests COMMAND animus_audio_in_pipeline_tests)
+
+      # #338: audio-out pipeline offline gates — WAV chunk walk and its
+      # named rejections, the polyphase resampler, the Opus frame contract
+      # through a real decode roundtrip, the pacer on a fake clock.
+      add_executable(animus_audio_out_pipeline_tests
+        tests/AudioOutPipelineTests.cpp
+        src/kernel/calls/AudioOutPipeline.cpp
+      )
+      # The kernel links opus PRIVATE and this suite decodes every packet
+      # it produces, so the codec is linked here as well.
+      target_link_libraries(animus_audio_out_pipeline_tests PRIVATE
+        animus_kernel jsoncpp_lib opus)
+      target_include_directories(animus_audio_out_pipeline_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${JSONCPP_INCLUDE_DIRS}
+      )
+      set_target_properties(animus_audio_out_pipeline_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+      )
+      add_test(NAME AudioOutPipelineTests COMMAND animus_audio_out_pipeline_tests)
+
+      # #337 leg-3 replay gate: real fvad over the Phase-0 capture vs the
+      # Python reference manifest (operational tool — audio is
+      # workspace-internal, never in the repo).
+      add_executable(animus_audio_in_replay
+        tools/audio_in_replay.cpp
+        src/kernel/calls/AudioInPipeline.cpp
+      )
+      target_link_libraries(animus_audio_in_replay PRIVATE
+        jsoncpp_lib fvad)
+      target_include_directories(animus_audio_in_replay PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${JSONCPP_INCLUDE_DIRS}
+      )
+      set_target_properties(animus_audio_in_replay PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+      )
+
+      # #336 live acceptance gate: drives the real CallAdapter through
+      # join -> status -> leave against production (secrets via --config
+      # file, never argv). Operational tool, not a ctest (needs a live
+      # signaling server + seat credentials).
+      add_executable(animus_call_adapter_probe
+        tools/call_adapter_probe.cpp
+        src/kernel/channel/CallAdapter.cpp
+        src/kernel/calls/SignalingClient.cpp
+      )
+      # This target compiles CallAdapter.cpp itself, so it needs the
+      # calls-lane libs the kernel links PRIVATE — the media wiring gave
+      # CallAdapter.cpp its rtc/ includes, and only the datachannel target
+      # carries that include dir.
+      target_link_libraries(animus_call_adapter_probe PRIVATE
+        animus_kernel jsoncpp_lib OpenSSL::Crypto ${ANIMUS_DROGON_TARGET}
+        datachannel opus fvad)
+      target_include_directories(animus_call_adapter_probe PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${JSONCPP_INCLUDE_DIRS}
+      )
+      set_target_properties(animus_call_adapter_probe PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+      )
+    endif()
+
     add_executable(animus_media_vault_tests
       tests/MediaVaultTests.cpp
     )
@@ -892,6 +1194,19 @@ if(ANIMUS_BUILD_TESTS)
     )
     add_test(NAME NodeManagerBindingTests COMMAND animus_node_manager_binding_tests)
 
+    add_executable(animus_cortex_tests
+      tests/CortexTests.cpp
+    )
+    target_link_libraries(animus_cortex_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_cortex_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_cortex_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME CortexTests COMMAND animus_cortex_tests)
+
     add_executable(animus_datastore_concurrency_tests
       tests/DataStoreConcurrencyTests.cpp
     )
@@ -942,6 +1257,8 @@ if(ANIMUS_BUILD_TESTS)
       ${CMAKE_CURRENT_SOURCE_DIR}/src
       ${JSONCPP_INCLUDE_DIRS}
     )
+    target_compile_definitions(animus_api_package_store_tests PRIVATE
+      ANIMUS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     set_target_properties(animus_api_package_store_tests PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
     )
@@ -1038,6 +1355,32 @@ if(ANIMUS_BUILD_TESTS)
       RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
     )
     add_test(NAME ActiveMemoryProviderTests COMMAND animus_active_memory_tests)
+
+    add_executable(animus_temporal_context_tests
+      tests/TemporalContextProviderTests.cpp
+    )
+    target_link_libraries(animus_temporal_context_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_temporal_context_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_temporal_context_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME TemporalContextProviderTests COMMAND animus_temporal_context_tests)
+
+    add_executable(animus_utf8_text_tests
+      tests/Utf8TextTests.cpp
+    )
+    target_link_libraries(animus_utf8_text_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_utf8_text_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_utf8_text_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME Utf8TextTests COMMAND animus_utf8_text_tests)
 
     add_executable(animus_memory_search_tests
       tests/MemorySearchTests.cpp
@@ -1207,6 +1550,71 @@ if(ANIMUS_BUILD_TESTS)
     )
     add_test(NAME ChannelManagerTests COMMAND animus_channel_manager_tests)
 
+    # #337-notify: offline unit gates for Talk call lifecycle notices —
+    # the pure decision seam (identifier + room token + config ->
+    # notice-or-drop) plus the config allowlist acceptance.
+    add_executable(animus_nextcloud_call_notice_tests
+      tests/NextcloudCallNoticeTests.cpp
+    )
+    target_link_libraries(animus_nextcloud_call_notice_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_nextcloud_call_notice_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_nextcloud_call_notice_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME NextcloudCallNoticeTests COMMAND animus_nextcloud_call_notice_tests)
+
+    # #370: offline unit gates for the Talk room watch list — the two
+    # stored shapes of `watch_tokens` (an array, or that array encoded as
+    # a string) read the same, and a value that cannot be read is reported.
+    add_executable(animus_nextcloud_watch_list_tests
+      tests/NextcloudWatchListTests.cpp
+    )
+    target_link_libraries(animus_nextcloud_watch_list_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_nextcloud_watch_list_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_nextcloud_watch_list_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME NextcloudWatchListTests COMMAND animus_nextcloud_watch_list_tests)
+
+    # #337 follow-up, own-message skip by user id: offline unit gates for the
+    # account-identity seam — the /cloud/user payload -> user id parse, and
+    # the login-name-or-user-id self test the Talk poll loop applies to own
+    # messages and own mentions.
+    add_executable(animus_nextcloud_own_message_tests
+      tests/NextcloudOwnMessageTests.cpp
+    )
+    target_link_libraries(animus_nextcloud_own_message_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_nextcloud_own_message_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_nextcloud_own_message_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME NextcloudOwnMessageTests COMMAND animus_nextcloud_own_message_tests)
+
+    # #360: BuildCookieHeader — the pure cookie-jar builder the calls
+    # adapter uses on the public lane (Talk sets several cookies on a
+    # room join; the call join needs them all, without attributes).
+    add_executable(animus_cookie_header_tests
+      tests/CookieHeaderTests.cpp
+    )
+    target_link_libraries(animus_cookie_header_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_cookie_header_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_cookie_header_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME CookieHeaderTests COMMAND animus_cookie_header_tests)
+
     add_executable(animus_crypto_utils_tests
       tests/CryptoUtilsTests.cpp
     )
@@ -1255,6 +1663,62 @@ if(ANIMUS_BUILD_TESTS)
       RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
     )
     add_test(NAME EmailToolReplyTests COMMAND animus_email_tool_reply_tests)
+
+    add_executable(animus_tool_call_sanitizer_tests
+      tests/ToolCallSanitizerTests.cpp
+    )
+    target_link_libraries(animus_tool_call_sanitizer_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_tool_call_sanitizer_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_tool_call_sanitizer_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME ToolCallSanitizerTests COMMAND animus_tool_call_sanitizer_tests)
+
+    add_executable(animus_active_mode_tests
+      tests/ActiveModeTests.cpp
+    )
+    target_link_libraries(animus_active_mode_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_active_mode_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_active_mode_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME ActiveModeTests COMMAND animus_active_mode_tests)
+
+    add_executable(animus_active_loop_tests
+      tests/ActiveLoopTests.cpp
+    )
+    target_link_libraries(animus_active_loop_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_active_loop_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    set_target_properties(animus_active_loop_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME ActiveLoopTests COMMAND animus_active_loop_tests)
+
+    add_executable(animus_active_runtime_tests
+      tests/ActiveRuntimeTests.cpp
+    )
+    target_link_libraries(animus_active_runtime_tests PRIVATE animus_kernel jsoncpp_lib)
+    target_include_directories(animus_active_runtime_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${JSONCPP_INCLUDE_DIRS}
+    )
+    # One test compares the kernel's default mission with the design doc.
+    target_compile_definitions(animus_active_runtime_tests PRIVATE
+      ANIMUS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    set_target_properties(animus_active_runtime_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/dist/bin"
+    )
+    add_test(NAME ActiveRuntimeTests COMMAND animus_active_runtime_tests)
 
     add_executable(animus_email_attachment_tests
       tests/EmailToolAttachmentTests.cpp

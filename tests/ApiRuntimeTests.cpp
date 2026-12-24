@@ -16,6 +16,8 @@
 
 #include <atomic>
 #include <cassert>
+#include <fstream>
+#include <iterator>
 #include <chrono>
 #include <filesystem>
 #include <cstring>
@@ -190,13 +192,18 @@ struct Fixture {
 ApiPackage InstallFixturePkg(Fixture& fx, const std::string& extra = "",
                              const std::string& egressField = "",
                              bool ownerInstalled = true,
-                             bool writesGated = false) {
+                             bool writesGated = false,
+                             const std::string& filesFromField = "") {
     std::string manifest = R"({
       "kind": "api_package", "name": "testpkg", "version": "0.1.0",
       "description": "fixture",
       "state_schema": {
         "token": {"type": "string", "secret": true},
         "base_url": {"type": "string", "default": "http://127.0.0.1:PORT"},
+        "user": {"type": "string", "default": "agent"},
+        "auth_header": {"type": "string", "secret": true},
+        "display_name": {"type": "string"},
+        "tts_url": {"type": "string", "default": "http://127.0.0.1:PORT"},
         "_cursor": {"type": "string"}
       },
       "commands": [
@@ -246,6 +253,13 @@ ApiPackage InstallFixturePkg(Fixture& fx, const std::string& extra = "",
         size_t cpos = manifest.find("      \"connections\": []");
         assert(cpos != std::string::npos);
         manifest.replace(cpos, 0, "      \"writes_gated\": true,\n");
+    }
+    // #69 notetaker handoff: declared sibling files areas (cross-package uploads)
+    if (!filesFromField.empty()) {
+        size_t cpos = manifest.find("      \"connections\": []");
+        assert(cpos != std::string::npos);
+        manifest.replace(cpos, 0,
+                         "      \"files_from\": " + filesFromField + ",\n");
     }
     ApiPackage pkg = fx.store.InstallFromManifest(manifest, "", "", ownerInstalled);
     fx.store.SetPackageEnabled(pkg.id, true);
@@ -394,6 +408,170 @@ int TestPrimaryTransport() {
            r["error"].asString().find("missing key: state.token") != std::string::npos,
            "interpolation failure names missing key");
     Assert(r["error"].asString().find("SECRET") == std::string::npos, "secret not leaked in error");
+    return 0;
+}
+
+// v0.3.0 (#300): nextcloud recording control + file get — scripts verbatim
+// from the nextcloud package manifest (source repo:
+// railstracks/animus-package-nextcloud, published on the registry as
+// `nextcloud`; no longer in-tree). Request templates are adapted to the
+// fixture's state vocabulary (Bearer {{state.token}} instead of Basic
+// {{state.auth_header}}, literal "agent" instead of {{state.user}}) — the
+// interpolation machinery under test is identical.
+int TestNextcloudRecordingCommands() {
+    Fixture fx;
+    const std::string extra = R"({"name": "recording status", "kind": "action",
+       "description": "room recording state",
+       "parameters": {"token": {"type": "string", "required": true}},
+       "request": {"method": "GET",
+                   "url": "{{state.base_url}}/ocs/v2.php/apps/spreed/api/v4/room/{{args.token}}",
+                   "headers": {"Authorization": "Bearer {{state.token}}",
+                               "OCS-APIREQUEST": "true", "Accept": "application/json"}},
+       "script": "function run(ctx) local r = ctx.request local j = r.json or {} local d = (j.ocs and j.ocs.data) or {} local rec = tonumber(d.callRecording) if rec == nil then return {success = false, output = 'recording status failed: HTTP '..tostring(r.status)..' - unexpected payload'} end local names = {[0]='none',[1]='video',[2]='audio',[3]='video_starting',[4]='audio_starting',[5]='failed'} return {output = 'callRecording: '..rec..' ('..names[rec]..') | hasCall: '..tostring(d.hasCall)..' | activeSince: '..tostring(d.activeSince), data = {callRecording = rec, state = names[rec], hasCall = d.hasCall, activeSince = d.activeSince}} end"},
+      {"name": "recording start", "kind": "action",
+       "description": "start recording",
+       "parameters": {"token": {"type": "string", "required": true},
+                      "status": {"type": "number", "required": true}},
+       "request": {"method": "POST",
+                   "url": "{{state.base_url}}/ocs/v2.php/apps/spreed/api/v1/recording/{{args.token}}",
+                   "headers": {"Authorization": "Bearer {{state.token}}",
+                               "OCS-APIREQUEST": "true", "Accept": "application/json",
+                               "Content-Type": "application/json"},
+                   "body": "{\"status\": {{args.status}}}"},
+       "script": "function run(ctx) local r = ctx.request if r.status == 200 then return {output = 'recording start accepted (status '..tostring(ctx.args.status)..'); poll recording status for activation'} end local j = r.json or {} local e = (j.ocs and j.ocs.data and j.ocs.data.error) or nil if e then return {success = false, output = 'recording start failed: HTTP '..tostring(r.status)..' ('..tostring(e)..')'} end return {success = false, output = 'recording start failed: HTTP '..tostring(r.status)} end"},
+      {"name": "recording stop", "kind": "action",
+       "description": "stop recording",
+       "parameters": {"token": {"type": "string", "required": true}},
+       "request": {"method": "DELETE",
+                   "url": "{{state.base_url}}/ocs/v2.php/apps/spreed/api/v1/recording/{{args.token}}",
+                   "headers": {"Authorization": "Bearer {{state.token}}",
+                               "OCS-APIREQUEST": "true", "Accept": "application/json"}},
+       "script": "function run(ctx) local r = ctx.request if r.status == 200 then return {output = 'recording stop accepted; finalization in progress'} end return {success = false, output = 'recording stop failed: HTTP '..tostring(r.status)} end"},
+      {"name": "file get", "kind": "action",
+       "description": "download file content",
+       "parameters": {"path": {"type": "string", "required": true}},
+       "request": {"method": "GET",
+                   "url": "{{state.base_url}}/remote.php/dav/files/agent/{{args.path}}",
+                   "headers": {"Authorization": "Bearer {{state.token}}"}},
+       "script": "function run(ctx) local r = ctx.request if r.status ~= 200 then return {success=false, output='file get failed: HTTP '..tostring(r.status)} end local b = r.body or '' local slug = ctx.args.path:lower():gsub('[^%w._-]+','-') if slug == '' then slug = 'download' end if #slug > 128 then slug = slug:sub(1,128) end if slug:sub(1,1) == '.' then slug = 'dl'..slug end local ok, err = ctx.fs.write(slug, b) if not ok then return {success=false, output='file get: fs write failed: '..tostring(err)} end local d = {path=ctx.args.path, size=#b, file=slug} if #b <= 4096 then d.content = b end return {output='retrieved '..ctx.args.path..' ('..#b..' bytes) -> files:'..slug, data=d} end"})";
+    InstallFixturePkg(fx, extra);
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        fx.server.rawBodies["/ocs/v2.php/apps/spreed/api/v4/room/tok1"] =
+            "{\"ocs\":{\"meta\":{\"status\":\"ok\"},\"data\":{\"callRecording\":2,"
+            "\"hasCall\":true,\"activeSince\":\"2026-11-12T18:00:00+00:00\"}}}";
+        fx.server.rawBodies["/ocs/v2.php/apps/spreed/api/v4/room/tok2"] =
+            "{\"ok\":true}";
+        fx.server.rawBodies["/remote.php/dav/files/agent/rec.txt"] =
+            "hello-talk-recording";
+    }
+
+    // recording status: OCS payload parse + callRecording mapping.
+    Json::Value args;
+    args["token"] = "tok1";
+    auto r = fx.runtime->ExecuteAction("testpkg", "recording status", "agent", args);
+    Assert(r["success"].asBool() &&
+           r["output"].asString().find("2 (audio)") != std::string::npos &&
+           r["output"].asString().find("hasCall: true") != std::string::npos,
+           "recording status maps callRecording to state name");
+    Assert(r["data"]["state"].asString() == "audio" &&
+           r["data"]["callRecording"].asInt() == 2,
+           "recording status data fields");
+
+    // recording status: non-OCS body fails loudly (no silent empty success).
+    args["token"] = "tok2";
+    r = fx.runtime->ExecuteAction("testpkg", "recording status", "agent", args);
+    Assert(!r["success"].asBool() &&
+           r["output"].asString().find("unexpected payload") != std::string::npos,
+           "recording status fails loudly on non-OCS payload");
+
+    // recording start: POST verb + exact template body on the wire.
+    Json::Value sa;
+    sa["token"] = "tok1";
+    sa["status"] = 2;
+    r = fx.runtime->ExecuteAction("testpkg", "recording start", "agent", sa);
+    Assert(r["success"].asBool() &&
+           r["output"].asString().find("accepted") != std::string::npos,
+           "recording start executed");
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        Assert(fx.server.lastMethod == "POST", "recording start is POST");
+        Assert(fx.server.lastBody == "{\"status\": 2}",
+               "recording start body exact on the wire");
+        Assert(fx.server.lastPath ==
+               "/ocs/v2.php/apps/spreed/api/v1/recording/tok1",
+               "recording start path interpolated");
+    }
+
+    // recording stop: DELETE verb.
+    Json::Value da;
+    da["token"] = "tok1";
+    r = fx.runtime->ExecuteAction("testpkg", "recording stop", "agent", da);
+    Assert(r["success"].asBool(), "recording stop executed");
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        Assert(fx.server.lastMethod == "DELETE", "recording stop is DELETE");
+    }
+
+    // file get: files-lane shape — body lands in the sandbox files area
+    // byte-exact; inline content only when small (kernel caps result strings).
+    const auto slurp = [](const std::string& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(f)),
+                           std::istreambuf_iterator<char>());
+    };
+    const std::string pkgFiles =
+        (std::filesystem::path(fx.filesRoot) / "testpkg").string();
+
+    Json::Value fa;
+    fa["path"] = "rec.txt";
+    r = fx.runtime->ExecuteAction("testpkg", "file get", "agent", fa);
+    Assert(r["success"].asBool() &&
+           r["output"].asString().find("(20 bytes)") != std::string::npos,
+           "file get reports byte size");
+    Assert(r["data"]["content"].asString() == "hello-talk-recording",
+           "file get inlines small content");
+    Assert(r["data"]["file"].asString() == "rec.txt",
+           "file get returns the sandbox slug");
+    Assert(slurp(pkgFiles + "/rec.txt") == "hello-talk-recording",
+           "file get writes body to files area byte-exact");
+
+    // file get: NUL-bearing (binary) body survives the bridge — regression
+    // for the lua_pushstring truncation found live on a 50KB PNG (8 bytes).
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        fx.server.rawBodies["/remote.php/dav/files/agent/bin.dat"] =
+            std::string("AB\x00CD", 5);
+    }
+    fa["path"] = "bin.dat";
+    r = fx.runtime->ExecuteAction("testpkg", "file get", "agent", fa);
+    Assert(r["success"].asBool() &&
+           r["output"].asString().find("(5 bytes)") != std::string::npos,
+           "file get length is NUL-safe");
+    Assert(r["data"]["content"].asString().size() == 5,
+           "file get content survives embedded NUL");
+    Assert(slurp(pkgFiles + "/bin.dat") == std::string("AB\x00CD", 5),
+           "file get NUL body written byte-exact");
+
+    // file get: large body travels via the files lane only (no inline
+    // content past the threshold) — regression for the kernel string cap
+    // truncating a 50KB PNG to ~10KB of transcoded garbage in the JSON.
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        fx.server.rawBodies["/remote.php/dav/files/agent/big.bin"] =
+            std::string(5000, 'x');
+    }
+    fa["path"] = "big.bin";
+    r = fx.runtime->ExecuteAction("testpkg", "file get", "agent", fa);
+    Assert(r["success"].asBool() &&
+           r["output"].asString().find("(5000 bytes)") != std::string::npos,
+           "file get large body success");
+    Assert(r["data"]["content"].asString().empty(),
+           "file get large body has no inline content");
+    Assert(r["data"]["size"].asInt() == 5000,
+           "file get large body reports size");
+    Assert(slurp(pkgFiles + "/big.bin").size() == 5000,
+           "file get large body written whole to files area");
     return 0;
 }
 
@@ -1047,7 +1225,11 @@ int TestWritesGate() {
         "script": "function run(ctx) local r = ctx.http.post(ctx.package.get_state('base_url')..'/orders', {body='{\"sym\":\"'..ctx.args.sym..'\"}'}) return {output='held '..tostring(r.approval_required ~= nil), data={held=r.approval_required ~= nil, digest=tostring(r.digest), status=r.status}} end"},)"
         R"({"name": "sandbox get", "kind": "action", "description": "d",
         "parameters": {},
-        "script": "function run(ctx) local r = ctx.http.get(ctx.package.get_state('base_url')..'/ping') return {output='status '..tostring(r.status), data={held=r.approval_required ~= nil}} end"},)";
+        "script": "function run(ctx) local r = ctx.http.get(ctx.package.get_state('base_url')..'/ping') return {output='status '..tostring(r.status), data={held=r.approval_required ~= nil}} end"},)"
+        R"({"name": "dav list", "kind": "action", "description": "d",
+        "parameters": {},
+        "request": {"method": "PROPFIND", "url": "{{state.base_url}}/dav", "headers": {"Depth": "1"}},
+        "script": "function run(ctx) return {output='dav '..tostring(ctx.request.status), data={held=ctx.request.approval_required ~= nil, status=ctx.request.status}} end"},)";
     auto pkg = InstallFixturePkg(fx, extra, "", /*ownerInstalled=*/true, /*writesGated=*/true);
 
     Json::Value args;
@@ -1096,6 +1278,35 @@ int TestWritesGate() {
            "GET passes ungated");
     Assert(fx.server.hits == 2, "read hit the server");
 
+    // --- WebDAV read verbs via declared templates: ungated (#293) --------
+    // Declared request templates never enter the #126 per-invocation gate
+    // (#106-bound declared content); PROPFIND is a read. This pins the
+    // property the nextcloud package's read lane leans on: file/calendar
+    // listings must never queue owner approval.
+    const size_t pendingBefore = fx.runtime->ListPendingWrites(pkg.id).size();
+    r = fx.runtime->ExecuteAction("testpkg", "dav list", "agent", Json::Value());
+    Assert(r["success"].asBool(), "declared PROPFIND executes in gated package");
+    Assert(!r["data"]["held"].asBool(), "declared PROPFIND is never write-held");
+    Assert(fx.server.hits == 3, "PROPFIND hit the transport");
+    Assert(fx.server.lastMethod == "PROPFIND",
+           "verb preserved to the wire (server saw '" + fx.server.lastMethod + "')");
+    Assert(fx.runtime->ListPendingWrites(pkg.id).size() == pendingBefore,
+           "read verb queued no new pending write");
+
+    // --- declared writes in a gated package: #106-bound, no hold --------
+    // Request-template writes ride the package content-hash approval
+    // (#106), NOT the per-invocation #126 gate — that gate is for
+    // runtime-composed (script) writes. This pins the split the
+    // nextcloud write lane leans on: file put/event put are declared
+    // templates; note create/share create compose bodies at runtime.
+    Json::Value po;
+    po["symbol"] = "AAPL";
+    po["qty"] = 2;
+    r = fx.runtime->ExecuteAction("testpkg", "post order", "agent", po);
+    Assert(r["success"].asBool(),
+           "declared write executes without per-invocation hold");
+    Assert(fx.server.hits == 4, "declared write hit the server");
+
     // --- TTL expiry --------------------------------------------------------
     {
         Fixture fx2;
@@ -1127,6 +1338,49 @@ int TestWritesGate() {
         Assert(!r3["data"]["held"].asBool(), "ungated package write passes");
         Assert(fx3.server.hits == 1, "ungated write hit the server");
     }
+    return 0;
+}
+
+// "writes":"standing" (v0.6.2): conversational output class — a command
+// declaring standing consent writes without the #126 per-invocation hold
+// (consent = owner-approved manifest at install; STANDING audit line keeps
+// the digest trail). Ruling (Melvin, Nov 17): talk say substitutes text
+// chat / IRC-DM class output — treat it as any form of text output.
+int TestWritesStanding() {
+    std::cerr << "  [runtime] #126 standing writes: conversational class ungated...\n";
+
+    Fixture fx;
+    std::string extra = R"({"name": "standing post", "kind": "action", "description": "d",
+        "parameters": {"sym": {"type": "string", "required": true}},
+        "writes": "standing",
+        "script": "function run(ctx) local r = ctx.http.post(ctx.package.get_state('base_url')..'/orders', {body='{\"sym\":\"'..ctx.args.sym..'\"}'}) return {output='posted '..tostring(r.status), data={held=r.approval_required ~= nil, status=r.status}} end"},)"
+        R"({"name": "gated post", "kind": "action", "description": "d",
+        "parameters": {"sym": {"type": "string", "required": true}},
+        "script": "function run(ctx) local r = ctx.http.post(ctx.package.get_state('base_url')..'/orders', {body='{\"sym\":\"'..ctx.args.sym..'\"}'}) return {output='held '..tostring(r.approval_required ~= nil), data={held=r.approval_required ~= nil, digest=tostring(r.digest), status=r.status}} end"},)";
+    auto pkg = InstallFixturePkg(fx, extra, "", /*ownerInstalled=*/true, /*writesGated=*/true);
+
+    // standing: passes immediately, hits the network, queues nothing
+    Json::Value args;
+    args["sym"] = "NVDA";
+    auto r = fx.runtime->ExecuteAction("testpkg", "standing post", "agent", args);
+    Assert(r["success"].asBool(), "standing write executes");
+    Assert(!r["data"]["held"].asBool(), "standing write not held");
+    Assert(r["data"]["status"].asInt() == 200, "standing write reached server");
+    Assert(fx.server.hits == 1, "standing write hit the network");
+    Json::Value pending = fx.runtime->ListPendingWrites(pkg.id);
+    Assert(pending.size() == 0, "standing write leaves no pending approval");
+
+    // repeatable — standing has no one-shot consumption semantics
+    r = fx.runtime->ExecuteAction("testpkg", "standing post", "agent", args);
+    Assert(!r["data"]["held"].asBool() && fx.server.hits == 2,
+           "standing write repeats without approval");
+
+    // control: same package, no field -> holds exactly as before
+    r = fx.runtime->ExecuteAction("testpkg", "gated post", "agent", args);
+    Assert(r["data"]["held"].asBool(), "undecorated write still holds");
+    Assert(fx.server.hits == 2, "gated write never touched the network");
+    pending = fx.runtime->ListPendingWrites(pkg.id);
+    Assert(pending.size() == 1, "gated write queues for approval");
     return 0;
 }
 
@@ -1407,11 +1661,731 @@ int TestCryptoPrimitives() {
     return 0;
 }
 
+// #69 package upload lane: ctx.http.upload composes multipart/raw kernel-side;
+// wire-truth (form fields, NUL-bearing bytes), #25 egress denial, files-area
+// scoping, and the #126 hold/approve cycle for gated packages.
+int TestScriptHttpUpload() {
+    std::cerr << "  [runtime] ctx.http.upload: multipart wire-truth, raw, gates, scoping...\n";
+    const std::string extra =
+        R"({"name": "upload file", "kind": "action", "description": "multipart upload",
+         "parameters": {"url": {"type": "string", "required": true}, "name": {"type": "string", "required": true}},
+         "script": "function run(ctx) local r = ctx.http.upload(ctx.args.url, {fields = {response_format = 'json'}, files = {{name = ctx.args.name, field = 'file', mime = 'audio/wav'}}}) if r.status ~= 200 then return {success = false, output = 'upload failed: status '..tostring(r.status)..' err '..tostring(r.error), data = {digest = r.digest}} end return {output = 'uploaded '..tostring(r.status)..' text '..tostring(r.json and r.json.text), data = {status = r.status}} end"},
+        {"name": "upload raw", "kind": "action", "description": "raw upload",
+         "parameters": {"url": {"type": "string", "required": true}, "name": {"type": "string", "required": true}},
+         "script": "function run(ctx) local r = ctx.http.upload(ctx.args.url, {file = {name = ctx.args.name}}) if r.status ~= 200 then return {success = false, output = 'raw upload failed: '..tostring(r.status)..' '..tostring(r.error)} end return {output = 'raw uploaded '..tostring(r.status)} end"})";
+    Fixture fx;
+    fx.server.rawBodies["/upload"] = R"({"text": "hello from the wire"})";
+    ApiPackage pkg = InstallFixturePkg(fx, extra, R"(["127.0.0.1"])", true, false);
+    (void)pkg;
+    const std::filesystem::path proot = std::filesystem::path(fx.filesRoot) / "testpkg";
+    std::filesystem::create_directories(proot);
+    const std::string bytes = std::string("AB\0CD", 5) + "-payload-";
+    {
+        std::ofstream f(proot / "sample.bin", std::ios::binary);
+        f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    Json::Value args;
+    args["url"] = "http://127.0.0.1:" + std::to_string(fx.port) + "/upload";
+    args["name"] = "sample.bin";
+    const int hits0 = fx.server.hits;
+    auto r = fx.runtime->ExecuteAction("testpkg", "upload file", "agent", args);
+    Assert(r["output"].asString().find("uploaded 200") != std::string::npos,
+           "multipart upload succeeds");
+    Assert(fx.server.hits == hits0 + 1, "exactly one server hit");
+    Assert(fx.server.lastMethod == "POST", "upload rides POST");
+    Assert(fx.server.lastPath == "/upload", "request path");
+    Assert(fx.server.lastBody.find("name=\"response_format\"") != std::string::npos,
+           "form field part present");
+    Assert(fx.server.lastBody.find("name=\"file\"; filename=\"sample.bin\"") !=
+               std::string::npos,
+           "file part header present");
+    Assert(fx.server.lastBody.find(std::string("AB\0CD", 5)) != std::string::npos,
+           "NUL-bearing bytes intact on the wire");
+    Assert(r["output"].asString().find("hello from the wire") != std::string::npos,
+           "canned JSON response auto-parsed and surfaced");
+    // raw mode: body is the exact bytes
+    args["url"] = "http://127.0.0.1:" + std::to_string(fx.port) + "/raw";
+    r = fx.runtime->ExecuteAction("testpkg", "upload raw", "agent", args);
+    Assert(r["output"].asString().find("raw uploaded") != std::string::npos,
+           "raw upload succeeds");
+    Assert(fx.server.lastBody == bytes, "raw body is byte-exact file content");
+    // egress denial
+    args["url"] = "http://foreign.test/upload";
+    r = fx.runtime->ExecuteAction("testpkg", "upload file", "agent", args);
+    Assert(r["output"].asString().find("upload failed") != std::string::npos &&
+               r["output"].asString().find("egress denied") != std::string::npos,
+           "foreign host refused by egress scope");
+    // traversal slug rejected loudly
+    args["url"] = "http://127.0.0.1:" + std::to_string(fx.port) + "/upload";
+    args["name"] = "../evil.bin";
+    r = fx.runtime->ExecuteAction("testpkg", "upload file", "agent", args);
+    Assert(r["output"].asString().find("invalid files-area slug") != std::string::npos,
+           "traversal slug rejected");
+    // missing file
+    args["name"] = "nope.bin";
+    r = fx.runtime->ExecuteAction("testpkg", "upload file", "agent", args);
+    Assert(r["output"].asString().find("upload read failed") != std::string::npos,
+           "missing file rejected");
+    const int hitsAfter = fx.server.hits;
+    // #126: writes_gated — upload held pending approval, then executes
+    Fixture fx2;
+    ApiPackage pkg2 = InstallFixturePkg(fx2, extra, R"(["127.0.0.1"])", true, true);
+    const std::filesystem::path proot2 =
+        std::filesystem::path(fx2.filesRoot) / "testpkg";
+    std::filesystem::create_directories(proot2);
+    {
+        std::ofstream f(proot2 / "sample.bin", std::ios::binary);
+        f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    Json::Value args2;
+    args2["url"] = "http://127.0.0.1:" + std::to_string(fx2.port) + "/upload";
+    args2["name"] = "sample.bin";
+    r = fx2.runtime->ExecuteAction("testpkg", "upload file", "agent", args2);
+    Assert(r["output"].asString().find("approval_required") != std::string::npos,
+           "gated upload held");
+    Assert(fx2.server.hits == 0, "held upload never touched the network");
+    const std::string digest = r["data"]["digest"].asString();
+    Assert(!digest.empty(), "digest surfaced to the caller");
+    Assert(fx2.runtime->ListPendingWrites(pkg2.id).size() == 1,
+           "one pending write listed");
+    Assert(fx2.runtime->ApproveWrite(pkg2.id, digest), "approve ok");
+    r = fx2.runtime->ExecuteAction("testpkg", "upload file", "agent", args2);
+    Assert(r["output"].asString().find("uploaded 200") != std::string::npos,
+           "approved upload executes");
+    Assert(fx2.server.hits == 1, "exactly one hit after approval");
+    Assert(fx.server.hits == hitsAfter, "no stray hits on the first fixture");
+    return 0;
+}
+
+// #69 stt package v0.1: transcribe — multipart wire shape against the
+// whisper contract, transcript surfaced in data AND persisted to the files
+// area (durable copy past the result-string cap), loud failure on bad input.
+int TestSttPackage() {
+    std::cerr << "  [runtime] stt package: transcribe...\n";
+    const std::string extra =
+        R"({"name": "transcribe", "kind": "action", "description": "Transcribe audio from the files area",
+         "parameters": {"file": {"type": "string", "required": true}, "mime": {"type": "string"}},
+         "script": "function run(ctx) local base = ctx.package.get_state('base_url') local r = ctx.http.upload(base..'/inference', {files = {{name = ctx.args.file, field = 'file', mime = ctx.args.mime or 'application/octet-stream'}}, fields = {response_format = 'json'}, timeout_s = 300}) if r.status ~= 200 or not (r.json and r.json.text) then return {success = false, output = 'transcribe failed: HTTP '..tostring(r.status)..(r.error and (' - '..tostring(r.error)) or '')} end local text = r.json.text local bn = ctx.args.file:match('[^/]+$') or ctx.args.file local ok, werr = ctx.fs.write(bn..'.txt', text) if not ok then return {success = false, output = 'transcribe failed: transcript persist: '..tostring(werr)} end return {output = 'transcribed '..tostring(#text)..' chars', data = {text = text, transcript_file = bn..'.txt'}} end"})";
+    Fixture fx;
+    fx.server.rawBodies["/inference"] = R"({"text": " hello from whisper"})";
+    InstallFixturePkg(fx, extra, R"(["127.0.0.1"])", true, false);
+    const std::filesystem::path proot = std::filesystem::path(fx.filesRoot) / "testpkg";
+    std::filesystem::create_directories(proot);
+    {
+        std::ofstream f(proot / "meeting.wav", std::ios::binary);
+        const std::string audio = "RIFFfake-audio-bytes";
+        f.write(audio.data(), static_cast<std::streamsize>(audio.size()));
+    }
+    Json::Value args;
+    args["file"] = "meeting.wav";
+    auto r = fx.runtime->ExecuteAction("testpkg", "transcribe", "agent", args);
+    Assert(r["output"].asString().find("transcribed 19 chars") != std::string::npos,
+           "stt transcribe output char count");
+    Assert(r["data"]["text"].asString() == " hello from whisper",
+           "stt transcript surfaced in data");
+    Assert(fx.server.lastMethod == "POST" && fx.server.lastPath == "/inference",
+           "stt request verb+path");
+    Assert(fx.server.lastBody.find("name=\"response_format\"") != std::string::npos,
+           "stt response_format field part");
+    Assert(fx.server.lastBody.find("name=\"file\"; filename=\"meeting.wav\"") !=
+               std::string::npos,
+           "stt file part header");
+    Assert(fx.server.lastBody.find("RIFFfake-audio-bytes") != std::string::npos,
+           "stt audio bytes on the wire");
+    std::ifstream tf(proot / "meeting.wav.txt", std::ios::binary);
+    std::string persisted((std::istreambuf_iterator<char>(tf)),
+                          std::istreambuf_iterator<char>());
+    Assert(persisted == " hello from whisper",
+           "stt transcript persisted to files area");
+    Assert(r["data"]["transcript_file"].asString() == "meeting.wav.txt",
+           "stt transcript_file named in data");
+    args["file"] = "missing.wav";
+    r = fx.runtime->ExecuteAction("testpkg", "transcribe", "agent", args);
+    Assert(!r["success"].asBool() &&
+               r["output"].asString().find("transcribe failed") != std::string::npos &&
+               r["output"].asString().find("upload read failed") != std::string::npos,
+           "stt missing file fails loudly");
+    return 0;
+}
+
+// A2 tts package v0.1.0: synthesize - JSON body against the piper1-gpl
+// /synthesize contract, WAV response persisted byte-exact to the files
+// area (binary body -> ctx.fs.write round-trip), phrase cap loud-fails,
+// non-WAV responses fail loudly.
+int TestTtsPackage() {
+    std::cerr << "  [runtime] tts package: synthesize...\n";
+    const std::string extra =
+        R"({"name": "synthesize", "kind": "action", "description": "Synthesize phrase to WAV",
+         "parameters": {"text": {"type": "string", "required": true},
+                        "voice": {"type": "string"},
+                        "filename": {"type": "string"}},
+         "script": "function run(ctx) local text = ctx.args.text or '' if #text == 0 then return {success = false, output = 'synthesize failed: text required'} end if #text > 300 then return {success = false, output = 'synthesize failed: phrase cap is 300 chars (keep the floor open - split into phrases, never slice) - got '..#text} end local t = {text = text} local v = ctx.args.voice or ctx.package.get_state('voice') or '' if v ~= '' then t.voice = v end local base = ctx.package.get_state('base_url') local r = ctx.http.post(base..'/synthesize', {headers = {['Content-Type'] = 'application/json'}, body = json.encode(t), timeout_s = 120}) if r.status ~= 200 then return {success = false, output = 'synthesize failed: HTTP '..tostring(r.status)..(r.error and (' - '..tostring(r.error)) or '')} end local body = r.body or '' if #body < 44 or body:sub(1, 4) ~= 'RIFF' then return {success = false, output = 'synthesize failed: no WAV returned ('..#body..' bytes) - service error?'} end local stem = ctx.args.filename if not stem then local d = ctx.crypto.sha256(text) stem = 'tts-'..(d and d:sub(1, 10) or 'phrase') end local fn = stem..'.wav' local ok, werr = ctx.fs.write(fn, body) if not ok then return {success = false, output = 'synthesize failed: persist: '..tostring(werr)} end return {output = 'synthesized '..#text..' chars -> '..fn..' ('..#body..' bytes)', data = {file = fn, bytes = #body, chars = #text}} end"})";
+    Fixture fx;
+    std::string wav = "RIFF";
+    wav += std::string("\x28\x00\x00\x00", 4);
+    wav += "WAVEfmt ";
+    wav.append(28, 'A');
+    fx.server.rawBodies["/synthesize"] = wav;
+    InstallFixturePkg(fx, extra, R"(["127.0.0.1"])", true, false);
+    const std::string phrase = "He said \"go\" then listened.";
+    Json::Value args;
+    args["text"] = phrase;
+    args["voice"] = "en_US-lessac-medium";
+    auto r = fx.runtime->ExecuteAction("testpkg", "synthesize", "agent", args);
+    Assert(r["output"].asString().find("synthesized " + std::to_string(phrase.size()) +
+                                        " chars") != std::string::npos,
+           "tts synthesize output char count");
+    Assert(fx.server.lastMethod == "POST" && fx.server.lastPath == "/synthesize",
+           "tts request verb+path");
+    Assert(fx.server.lastBody.find("\"text\"") != std::string::npos,
+           "tts JSON text field");
+    Assert(fx.server.lastBody.find("He said \\\"go\\\"") != std::string::npos,
+           "tts phrase escaped through json.encode");
+    Assert(fx.server.lastBody.find("lessac") != std::string::npos,
+           "tts voice in payload");
+    const std::string fname = r["data"]["file"].asString();
+    Assert(fname.size() == 18 && fname.substr(0, 4) == "tts-" &&
+               fname.substr(14) == ".wav",
+           "tts derived filename shape");
+    std::ifstream wf(std::filesystem::path(fx.filesRoot) / "testpkg" / fname,
+                     std::ios::binary);
+    std::string persisted((std::istreambuf_iterator<char>(wf)),
+                          std::istreambuf_iterator<char>());
+    Assert(persisted == wav, "tts WAV persisted byte-exact (binary fs round-trip)");
+    Assert(r["data"]["bytes"].asInt() == static_cast<int>(wav.size()),
+           "tts bytes surfaced in data");
+    args["filename"] = "reply-01";
+    r = fx.runtime->ExecuteAction("testpkg", "synthesize", "agent", args);
+    Assert(r["data"]["file"].asString() == "reply-01.wav",
+           "tts explicit filename honored");
+    args.removeMember("filename");
+    args.removeMember("voice");
+    args["text"] = std::string(301, 'a');
+    r = fx.runtime->ExecuteAction("testpkg", "synthesize", "agent", args);
+    Assert(!r["success"].asBool() &&
+               r["output"].asString().find("phrase cap") != std::string::npos,
+           "tts over-cap phrase fails loudly");
+    args["text"] = "";
+    r = fx.runtime->ExecuteAction("testpkg", "synthesize", "agent", args);
+    Assert(!r["success"].asBool() &&
+               r["output"].asString().find("text required") != std::string::npos,
+           "tts empty text fails loudly");
+    args["text"] = "short phrase";
+    fx.server.rawBodies["/synthesize"] = "Internal Server Error";
+    r = fx.runtime->ExecuteAction("testpkg", "synthesize", "agent", args);
+    Assert(!r["success"].asBool() &&
+               r["output"].asString().find("no WAV returned") != std::string::npos,
+           "tts non-WAV response fails loudly");
+    return 0;
+}
+
+// #69 notetaker handoff: files_from — declared sibling reads resolve
+// kernel-side against the sibling's files area ("<pkg>/<slug>" refs),
+// undeclared siblings are denied loudly egress-style, traversal via the
+// pkg prefix is rejected. Bare names stay own-area (back-compat, covered
+// by the upload tests above).
+int TestScriptHttpUploadFilesFrom() {
+    std::cerr << "  [runtime] ctx.http.upload files_from...\n";
+    const std::string extra =
+        R"({"name": "send", "kind": "action", "description": "Upload named file",
+         "parameters": {"file": {"type": "string", "required": true},
+                        "url": {"type": "string", "required": true}},
+         "script": "function run(ctx) local r = ctx.http.upload(ctx.args.url, {files = {{name = ctx.args.file, field='file'}}}) if r.status ~= 200 then return {success=false, output='upload failed: '..tostring(r.status)..(r.error and (' - '..tostring(r.error)) or '')} end return {output='ok'} end"})";
+    Fixture fx;
+    fx.server.rawBodies["/up"] = "ok";
+    InstallFixturePkg(fx, extra, R"(["127.0.0.1"])", true, false, R"(["peer"])");
+    // peer = recording source (nextcloud stand-in): installed + seeded
+    const std::string peerManifest = R"({
+      "kind": "api_package", "name": "peer", "version": "0.1.0",
+      "description": "peer fixture - recording source",
+      "commands": [{"name": "noop", "kind": "action", "description": "noop",
+         "script": "function run(ctx) return {output='noop'} end"}],
+      "connections": []
+    })";
+    ApiPackage peer = fx.store.InstallFromManifest(peerManifest, "", "", true);
+    fx.store.SetPackageEnabled(peer.id, true);
+    const std::filesystem::path peerRoot =
+        std::filesystem::path(fx.filesRoot) / "peer";
+    std::filesystem::create_directories(peerRoot);
+    {
+        std::ofstream f(peerRoot / "rec.ogg", std::ios::binary);
+        const std::string audio = "PEER-RECORDING-BYTES";
+        f.write(audio.data(), static_cast<std::streamsize>(audio.size()));
+    }
+    Json::Value args;
+    args["url"] = "http://127.0.0.1:" + std::to_string(fx.port) + "/up";
+    args["file"] = "peer/rec.ogg";
+    auto r = fx.runtime->ExecuteAction("testpkg", "send", "agent", args);
+    Assert(r["success"].asBool(), "files_from sibling upload succeeds");
+    Assert(fx.server.lastBody.find("PEER-RECORDING-BYTES") != std::string::npos,
+           "sibling bytes on the wire");
+    Assert(fx.server.lastBody.find("filename=\"rec.ogg\"") != std::string::npos,
+           "sibling part filename is the slug");
+    // undeclared sibling: denied loudly, nothing touches the wire
+    const int hitsBefore = fx.server.hits.load();
+    args["file"] = "other/x.dat";
+    r = fx.runtime->ExecuteAction("testpkg", "send", "agent", args);
+    Assert(!r["success"].asBool() &&
+               r["output"].asString().find("files_from") != std::string::npos,
+           "undeclared sibling denied loudly");
+    Assert(fx.server.hits == hitsBefore, "denied upload never hit the wire");
+    // traversal via the pkg prefix: slug carries slashes -> rejected
+    args["file"] = "peer/../testpkg/secret.dat";
+    r = fx.runtime->ExecuteAction("testpkg", "send", "agent", args);
+    Assert(!r["success"].asBool() &&
+               r["output"].asString().find("invalid files-area slug") !=
+                   std::string::npos,
+           "traversal via pkg prefix rejected");
+    return 0;
+}
+
+// v0.4.0 (#293): office depth — connect + files list dir, recordings list,
+// share list/delete, deck suite, note get/update/delete, event query/delete,
+// activity feed. Scripts and request templates are VERBATIM from
+// the nextcloud package manifest (source repo:
+// railstracks/animus-package-nextcloud; no longer in-tree); the fixture
+// state schema carries user/auth_header so {{state.*}} interpolation
+// resolves without adaptation.
+int TestNextcloudOfficeCommands() {
+    Fixture fx;
+    const std::string extra = R"nk({"name":"connect","kind":"action","description":"Validate an app password against the instance and store the precomputed Authorization header and display name (display_name state). Get the app password from the animus-agent account (Settings \u2192 Security \u2192 Devices & sessions).","parameters":{"user":{"type":"string","required":true},"app_password":{"type":"string","required":true,"secret":true}},"script":"function run(ctx) local h = 'Basic '..b64.encode(ctx.args.user..':'..ctx.args.app_password) local r = ctx.http.get(ctx.package.get_state('base_url')..'/ocs/v2.php/cloud/user?format=json', {headers = {['Authorization'] = h, ['OCS-APIREQUEST'] = 'true', ['Accept'] = 'application/json'}}) if r.status ~= 200 then return {success = false, output = 'connect failed: HTTP '..tostring(r.status)..(r.error and (' - '..tostring(r.error)) or '')} end local o = r.json and r.json.ocs if not o or not o.data or not o.data.id then return {success = false, output = 'connect failed: unexpected OCS payload (HTTP '..tostring(r.status)..')'} end local ok1 = ctx.package.set_state('user', ctx.args.user) local ok2 = ctx.package.set_state('auth_header', h) local ok3 = ctx.package.set_state('display_name', tostring(o.data['display-name'] or '')) if not ok1 or not ok2 or not ok3 then return {success = false, output = 'connect failed: state persist error'} end return {output = 'connected as '..o.data.id..' ('..tostring(o.data['display-name'])..')', data = {user_id = o.data.id}} end"},{"name":"files list dir","kind":"action","description":"List a folder's contents (PROPFIND, Depth 1). path is relative to the account root, percent-encoded (spaces %20), trailing slash optional. Bare-root listing: files list.","parameters":{"path":{"type":"string","required":true}},"request":{"method":"PROPFIND","url":"{{state.base_url}}/remote.php/dav/files/{{state.user}}/{{args.path}}","headers":{"Authorization":"{{state.auth_header}}","Depth":"1"}},"script":"function run(ctx) local b = ctx.request.body or '' local rows = {} for resp in b:gmatch('<d:response>.-</d:response>') do local href = resp:match('<d:href>([^<]+)</d:href>') or '' local is_dir = resp:match('<d:resourcetype>%s*<d:collection') ~= nil local size = resp:match('<d:getcontentlength>([^<]+)<') or '' local mtime = resp:match('<d:getlastmodified>([^<]+)</d:getlastmodified>') or '' local name = href:match('([^/]+)/?$') or href name = name:gsub('%%20', ' ') table.insert(rows, {name = name, type = is_dir and 'dir' or 'file', size = tonumber(size) or 0, modified = mtime, href = href}) end if #rows == 0 then return {success = false, output = 'files list dir: no response rows parsed - unexpected body shape (HTTP '..tostring(ctx.request.status)..')'} end return {output = #rows..' entries', data = rows} end"},{"name":"recordings list","kind":"action","description":"List Talk rooms that have call recordings (PROPFIND on Talk/Recording/, Depth 1). Rooms appear after their first finalized recording; each room dir holds the .ogg files (list them via files list dir Talk/Recording/<token>/).","parameters":{},"request":{"method":"PROPFIND","url":"{{state.base_url}}/remote.php/dav/files/{{state.user}}/Talk/Recording/","headers":{"Authorization":"{{state.auth_header}}","Depth":"1"}},"script":"function run(ctx) local b = ctx.request.body or '' local rows = {} local n = 0 for resp in b:gmatch('<d:response>.-</d:response>') do n = n + 1 local href = resp:match('<d:href>([^<]+)</d:href>') or '' local is_dir = resp:match('<d:resourcetype>%s*<d:collection') ~= nil local name = href:match('([^/]+)/?$') or href if is_dir and name ~= 'Recording' then table.insert(rows, {room = name, href = href}) end end if n == 0 then return {success = false, output = 'recordings list: no response rows parsed - unexpected body shape (HTTP '..tostring(ctx.request.status)..') - Talk/Recording absent?'} end return {output = #rows..' recorded rooms', data = rows} end"},{"name":"share list","kind":"action","description":"List link shares (OCS files_sharing). Rows: id, type (3=public link), owner, path, url, token.","parameters":{},"request":{"method":"GET","url":"{{state.base_url}}/ocs/v2.php/apps/files_sharing/api/v1/shares?format=json","headers":{"Authorization":"{{state.auth_header}}","OCS-APIREQUEST":"true","Accept":"application/json"}},"script":"function run(ctx) local r = ctx.request local j = r.json or {} local meta = (j.ocs and j.ocs.meta) or {} local d = (j.ocs and j.ocs.data) or {} if meta.statuscode and meta.statuscode ~= 200 then return {success = false, output = 'share list failed: OCS '..tostring(meta.statuscode)..' '..tostring(meta.message or '')} end if type(d) ~= 'table' then return {success = false, output = 'share list: unexpected OCS payload (HTTP '..tostring(r.status)..')'} end local rows = {} for _, s in ipairs(d) do table.insert(rows, {id = s.id, type = s.share_type, owner = s.uid_owner, path = s.file_target or s.path, url = s.url, token = s.token}) end return {output = #rows..' shares', data = rows} end"},{"name":"share delete","kind":"action","description":"Delete a share by id (OCS files_sharing). Write - per-invocation #126 approval applies.","parameters":{"id":{"type":"string","required":true}},"script":"function run(ctx) local r = ctx.http.delete(ctx.package.get_state('base_url')..'/ocs/v2.php/apps/files_sharing/api/v1/shares/'..tostring(ctx.args.id)..'?format=json', {headers = {['Authorization'] = ctx.package.get_state('auth_header'), ['OCS-APIREQUEST'] = 'true', ['Accept'] = 'application/json'}}) if r.status ~= 200 then return {success = false, output = 'share delete failed: HTTP '..tostring(r.status)..(r.error and (' - '..tostring(r.error)) or '')} end local j = r.json or {} local meta = (j.ocs and j.ocs.meta) or {} if meta.statuscode and meta.statuscode ~= 200 then return {success = false, output = 'share delete failed: OCS '..tostring(meta.statuscode)..' '..tostring(meta.message or '')} end return {output = 'share '..tostring(ctx.args.id)..' deleted'} end"},{"name":"deck boards","kind":"action","description":"List Deck boards (REST). Rows: id, title, color, archived.","parameters":{},"request":{"method":"GET","url":"{{state.base_url}}/index.php/apps/deck/api/v1.0/boards","headers":{"Authorization":"{{state.auth_header}}","Accept":"application/json"}},"script":"function run(ctx) local r = ctx.request if r.status ~= 200 then return {success = false, output = 'deck boards failed: HTTP '..tostring(r.status)} end local j = r.json if type(j) ~= 'table' then return {success = false, output = 'deck boards: unexpected payload (HTTP '..tostring(r.status)..')'} end local rows = {} for _, b in ipairs(j) do table.insert(rows, {id = b.id, title = b.title, color = b.color, archived = b.archived}) end return {output = #rows..' boards', data = rows} end"},{"name":"deck stacks","kind":"action","description":"List a board's stacks with their cards (REST). Rows: id, title, cards[{id,title}].","parameters":{"board":{"type":"string","required":true}},"request":{"method":"GET","url":"{{state.base_url}}/index.php/apps/deck/api/v1.0/boards/{{args.board}}/stacks","headers":{"Authorization":"{{state.auth_header}}","Accept":"application/json"}},"script":"function run(ctx) local r = ctx.request if r.status ~= 200 then return {success = false, output = 'deck stacks failed: HTTP '..tostring(r.status)} end local j = r.json if type(j) ~= 'table' then return {success = false, output = 'deck stacks: unexpected payload (HTTP '..tostring(r.status)..')'} end local rows = {} for _, s in ipairs(j) do local cards = {} if type(s.cards) == 'table' then for _, c in ipairs(s.cards) do table.insert(cards, {id = c.id, title = c.title}) end end table.insert(rows, {id = s.id, title = s.title, cards = cards}) end if #rows == 0 then return {success = false, output = 'deck stacks: no stacks parsed (HTTP '..tostring(r.status)..') - board exists?'} end return {output = #rows..' stacks', data = rows} end"},{"name":"deck card create","kind":"action","description":"Create a card in a stack (REST). description optional. Write - per-invocation #126 approval applies.","parameters":{"board":{"type":"string","required":true},"stack":{"type":"string","required":true},"title":{"type":"string","required":true},"description":{"type":"string","required":false}},"script":"function run(ctx) local body = {title = ctx.args.title} if ctx.args.description then body.description = ctx.args.description end local r = ctx.http.post(ctx.package.get_state('base_url')..'/index.php/apps/deck/api/v1.0/boards/'..tostring(ctx.args.board)..'/stacks/'..tostring(ctx.args.stack)..'/cards', {headers = {['Authorization'] = ctx.package.get_state('auth_header'), ['Accept'] = 'application/json', ['Content-Type'] = 'application/json'}, body = json.encode(body)}) if r.status ~= 200 then return {success = false, output = 'deck card create failed: HTTP '..tostring(r.status)..(r.error and (' - '..tostring(r.error)) or '')} end local j = r.json or {} return {output = 'card '..tostring(j.id)..': '..tostring(j.title), data = {id = j.id, title = j.title, stackId = j.stackId}} end"},{"name":"deck card update","kind":"action","description":"Update a card's title and/or description (REST PUT). At least one of title/description required. Write - per-invocation #126 approval applies.","parameters":{"board":{"type":"string","required":true},"stack":{"type":"string","required":true},"card":{"type":"string","required":true},"title":{"type":"string","required":false},"description":{"type":"string","required":false}},"script":"function run(ctx) if ctx.args.title == nil and ctx.args.description == nil then return {success = false, output = 'deck card update: nothing to update (title or description required)'} end local body = {} if ctx.args.title ~= nil then body.title = ctx.args.title end if ctx.args.description ~= nil then body.description = ctx.args.description end local r = ctx.http.put(ctx.package.get_state('base_url')..'/index.php/apps/deck/api/v1.0/boards/'..tostring(ctx.args.board)..'/stacks/'..tostring(ctx.args.stack)..'/cards/'..tostring(ctx.args.card), {headers = {['Authorization'] = ctx.package.get_state('auth_header'), ['Accept'] = 'application/json', ['Content-Type'] = 'application/json'}, body = json.encode(body)}) if r.status ~= 200 then return {success = false, output = 'deck card update failed: HTTP '..tostring(r.status)..(r.error and (' - '..tostring(r.error)) or '')} end local j = r.json or {} return {output = 'card '..tostring(j.id)..': '..tostring(j.title), data = {id = j.id, title = j.title, stackId = j.stackId}} end"},{"name":"deck card move","kind":"action","description":"Move a card to another stack (REST PUT with stackId). to_stack is the target stack id. Write - per-invocation #126 approval applies.","parameters":{"board":{"type":"string","required":true},"stack":{"type":"string","required":true},"card":{"type":"string","required":true},"to_stack":{"type":"string","required":true}},"script":"function run(ctx) local r = ctx.http.put(ctx.package.get_state('base_url')..'/index.php/apps/deck/api/v1.0/boards/'..tostring(ctx.args.board)..'/stacks/'..tostring(ctx.args.stack)..'/cards/'..tostring(ctx.args.card), {headers = {['Authorization'] = ctx.package.get_state('auth_header'), ['Accept'] = 'application/json', ['Content-Type'] = 'application/json'}, body = json.encode({stackId = tonumber(ctx.args.to_stack)})}) if r.status ~= 200 then return {success = false, output = 'deck card move failed: HTTP '..tostring(r.status)..(r.error and (' - '..tostring(r.error)) or '')} end local j = r.json or {} return {output = 'card '..tostring(ctx.args.card)..' -> stack '..tostring(j.stackId or ctx.args.to_stack), data = {id = j.id, stackId = j.stackId}} end"},{"name":"deck card delete","kind":"action","description":"Delete a card (REST). Write - per-invocation #126 approval applies.","parameters":{"board":{"type":"string","required":true},"stack":{"type":"string","required":true},"card":{"type":"string","required":true}},"script":"function run(ctx) local r = ctx.http.delete(ctx.package.get_state('base_url')..'/index.php/apps/deck/api/v1.0/boards/'..tostring(ctx.args.board)..'/stacks/'..tostring(ctx.args.stack)..'/cards/'..tostring(ctx.args.card), {headers = {['Authorization'] = ctx.package.get_state('auth_header'), ['Accept'] = 'application/json'}}) if r.status ~= 200 and r.status ~= 204 then return {success = false, output = 'deck card delete failed: HTTP '..tostring(r.status)..(r.error and (' - '..tostring(r.error)) or '')} end return {output = 'card '..tostring(ctx.args.card)..' deleted'} end"},{"name":"note get","kind":"action","description":"Fetch one note by id (Notes app API). Returns {id, title, content, modified}. Content travels in the result lane - kernel caps oversized strings.","parameters":{"id":{"type":"string","required":true}},"request":{"method":"GET","url":"{{state.base_url}}/index.php/apps/notes/api/v1/notes/{{args.id}}","headers":{"Authorization":"{{state.auth_header}}","Accept":"application/json"}},"script":"function run(ctx) local r = ctx.request local j = r.json or {} if r.status ~= 200 or j.id == nil then return {success = false, output = 'note get failed: HTTP '..tostring(r.status)} end return {output = 'note '..tostring(j.id)..': '..tostring(j.title), data = {id = j.id, title = j.title, content = j.content, modified = j.modified}} end"},{"name":"note update","kind":"action","description":"Update a note's title and/or content by id (Notes app API PUT). At least one of title/content required. Write - per-invocation #126 approval applies.","parameters":{"id":{"type":"string","required":true},"title":{"type":"string","required":false},"content":{"type":"string","required":false}},"script":"function run(ctx) if ctx.args.title == nil and ctx.args.content == nil then return {success = false, output = 'note update: nothing to update (title or content required)'} end local body = {} if ctx.args.title ~= nil then body.title = ctx.args.title end if ctx.args.content ~= nil then body.content = ctx.args.content end local r = ctx.http.put(ctx.package.get_state('base_url')..'/index.php/apps/notes/api/v1/notes/'..tostring(ctx.args.id), {headers = {['Authorization'] = ctx.package.get_state('auth_header'), ['Accept'] = 'application/json', ['Content-Type'] = 'application/json'}, body = json.encode(body)}) if r.status ~= 200 then return {success = false, output = 'note update failed: HTTP '..tostring(r.status)..(r.error and (' - '..tostring(r.error)) or '')} end local j = r.json or {} return {output = 'note '..tostring(j.id)..': '..tostring(j.title), data = {id = j.id, title = j.title, modified = j.modified}} end"},{"name":"note delete","kind":"action","description":"Delete a note by id (Notes app API). Write - per-invocation #126 approval applies.","parameters":{"id":{"type":"string","required":true}},"script":"function run(ctx) local r = ctx.http.delete(ctx.package.get_state('base_url')..'/index.php/apps/notes/api/v1/notes/'..tostring(ctx.args.id), {headers = {['Authorization'] = ctx.package.get_state('auth_header'), ['Accept'] = 'application/json'}}) if r.status ~= 200 and r.status ~= 204 then return {success = false, output = 'note delete failed: HTTP '..tostring(r.status)..(r.error and (' - '..tostring(r.error)) or '')} end return {output = 'note '..tostring(ctx.args.id)..' deleted'} end"},{"name":"event query","kind":"action","description":"Find events in a UTC time range (CalDAV REPORT calendar-query). start/end are iCalendar UTC datetimes like 20261116T000000Z; calendar is the calendar name from cal list. Rows: uid, summary, dtstart, href.","parameters":{"calendar":{"type":"string","required":true},"start":{"type":"string","required":true},"end":{"type":"string","required":true}},"request":{"method":"REPORT","url":"{{state.base_url}}/remote.php/dav/calendars/{{state.user}}/{{args.calendar}}/","headers":{"Authorization":"{{state.auth_header}}","Depth":"1","Content-Type":"application/xml"},"body":"<?xml version=\"1.0\" encoding=\"utf-8\"?><c:calendar-query xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name=\"VCALENDAR\"><c:comp-filter name=\"VEVENT\"><c:time-range start=\"{{args.start}}\" end=\"{{args.end}}\"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"},"script":"function run(ctx) local b = ctx.request.body or '' local rows = {} local n = 0 for resp in b:gmatch('<d:response>.-</d:response>') do n = n + 1 local href = resp:match('<d:href>([^<]+)</d:href>') or '' local ics = resp:match('<cal:calendar%-data>(.-)</cal:calendar%-data>') or resp:match('<x1:calendar%-data>(.-)</x1:calendar%-data>') or '' if href ~= '' and ics ~= '' then local uid = ics:match('UID:([^%c%s]+)') or (href:match('([^/]+)%.ics$') or href) local summary = ics:match('SUMMARY:([^%c]+)') or '' summary = summary:gsub('%s+$', '') local dtstart = ics:match('DTSTART:([^%c]+)') or '' dtstart = dtstart:gsub('%s+$', '') table.insert(rows, {uid = uid, summary = summary, dtstart = dtstart, href = href}) end end if n == 0 then return {success = false, output = 'event query: no response rows parsed - unexpected body shape (HTTP '..tostring(ctx.request.status)..')'} end return {output = #rows..' events in range', data = rows} end"},{"name":"event delete","kind":"action","description":"Delete an event by uid (CalDAV DELETE on the .ics resource). Write - per-invocation #126 approval applies.","parameters":{"calendar":{"type":"string","required":true},"uid":{"type":"string","required":true}},"request":{"method":"DELETE","url":"{{state.base_url}}/remote.php/dav/calendars/{{state.user}}/{{args.calendar}}/{{args.uid}}.ics","headers":{"Authorization":"{{state.auth_header}}"}},"script":"function run(ctx) local r = ctx.request if r.status ~= 200 and r.status ~= 204 then return {success = false, output = 'event delete failed: HTTP '..tostring(r.status)} end return {output = 'event '..tostring(ctx.args.uid)..' deleted'} end"},{"name":"activity feed","kind":"action","description":"Read the Activity feed (OCS v2). limit is rows per page (20-50 sane). Rows: id, app, type, user, subject, when.","parameters":{"limit":{"type":"number","required":true}},"request":{"method":"GET","url":"{{state.base_url}}/ocs/v2.php/apps/activity/api/v2/activity?format=json&limit={{args.limit}}","headers":{"Authorization":"{{state.auth_header}}","OCS-APIREQUEST":"true","Accept":"application/json"}},"script":"function run(ctx) local r = ctx.request local j = r.json or {} local meta = (j.ocs and j.ocs.meta) or {} local d = (j.ocs and j.ocs.data) or {} if meta.statuscode and meta.statuscode ~= 200 then return {success = false, output = 'activity feed failed: OCS '..tostring(meta.statuscode)..' '..tostring(meta.message or '')} end if type(d) ~= 'table' then return {success = false, output = 'activity feed: unexpected OCS payload (HTTP '..tostring(r.status)..')'} end local rows = {} for _, a in ipairs(d) do table.insert(rows, {id = a.activity_id, app = a.app, type = a.type, user = a.user, subject = a.subject, when = a.datetime}) end return {output = #rows..' activity rows', data = rows} end"})nk";
+    InstallFixturePkg(fx, extra);
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        fx.server.rawBodies["/ocs/v2.php/cloud/user"] =
+            "{\"ocs\":{\"meta\":{\"status\":\"ok\",\"statuscode\":200},"
+            "\"data\":{\"id\":\"agent\",\"display-name\":\"Agent\"}}}";
+        fx.server.rawBodies["/index.php/apps/deck/api/v1.0/boards"] =
+            "[{\"id\":7,\"title\":\"Roadmap\",\"color\":\"00ff00\",\"archived\":false},"
+            "{\"id\":9,\"title\":\"Ops\",\"color\":\"ff0000\",\"archived\":false}]";
+        fx.server.rawBodies["/index.php/apps/deck/api/v1.0/boards/7/stacks"] =
+            "[{\"id\":21,\"title\":\"To do\",\"cards\":[{\"id\":101,\"title\":\"Ship v0.4.0\",\"stackId\":21}]},"
+            "{\"id\":22,\"title\":\"Done\",\"cards\":[]}]";
+        fx.server.rawBodies["/index.php/apps/deck/api/v1.0/boards/7/stacks/21/cards"] =
+            "{\"id\":102,\"title\":\"Test card\",\"stackId\":21}";
+        fx.server.rawBodies["/index.php/apps/notes/api/v1/notes/42"] =
+            "{\"id\":42,\"title\":\"Scratch\",\"content\":\"hello note\",\"modified\":1795000000}";
+        fx.server.rawBodies["/ocs/v2.php/apps/files_sharing/api/v1/shares"] =
+            "{\"ocs\":{\"meta\":{\"status\":\"ok\",\"statuscode\":200},\"data\":[{"
+            "\"id\":\"12\",\"share_type\":3,\"uid_owner\":\"agent\","
+            "\"file_target\":\"/Talk/Recording/d7vv2vaa\","
+            "\"url\":\"https://nc.example/s/abc123\",\"token\":\"abc123\"}]}}";
+        fx.server.rawBodies["/ocs/v2.php/apps/activity/api/v2/activity"] =
+            "{\"ocs\":{\"meta\":{\"status\":\"ok\",\"statuscode\":200},\"data\":[{"
+            "\"activity_id\":\"55\",\"app\":\"spreed\",\"type\":\"call\","
+            "\"user\":\"melvin\",\"subject\":\"You attended a call\","
+            "\"datetime\":\"2026-11-15T20:31:00+00:00\"}]}}";
+        fx.server.rawBodies["/remote.php/dav/files/agent/sub/"] =
+            "<d:multistatus xmlns:d=\"DAV:\">"
+            "<d:response><d:href>/remote.php/dav/files/agent/sub/</d:href>"
+            "<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>"
+            "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            "<d:response><d:href>/remote.php/dav/files/agent/sub/notes.txt</d:href>"
+            "<d:propstat><d:prop><d:resourcetype/><d:getcontentlength>20</d:getcontentlength>"
+            "<d:getlastmodified>Mon, 16 Nov 2026 06:00:00 GMT</d:getlastmodified></d:prop>"
+            "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            "</d:multistatus>";
+        fx.server.rawBodies["/remote.php/dav/files/agent/Talk/Recording/"] =
+            "<d:multistatus xmlns:d=\"DAV:\">"
+            "<d:response><d:href>/remote.php/dav/files/agent/Talk/Recording/</d:href>"
+            "<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>"
+            "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            "<d:response><d:href>/remote.php/dav/files/agent/Talk/Recording/d7vv2vaa/</d:href>"
+            "<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>"
+            "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            "</d:multistatus>";
+        fx.server.rawBodies["/remote.php/dav/calendars/agent/personal/"] =
+            "<d:multistatus xmlns:d=\"DAV:\" xmlns:cal=\"urn:ietf:params:xml:ns:caldav\">"
+            "<d:response><d:href>/remote.php/dav/calendars/agent/personal/standup-1.ics</d:href>"
+            "<d:propstat><d:prop><cal:calendar-data>BEGIN:VCALENDAR\n"
+            "VERSION:2.0\nBEGIN:VEVENT\nUID:standup-1\nSUMMARY:Standup\n"
+            "DTSTART:20261116T080000Z\nEND:VEVENT\nEND:VCALENDAR</cal:calendar-data></d:prop>"
+            "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            "</d:multistatus>";
+        fx.server.rawBodies["/remote.php/dav/calendars/agent/empty/"] =
+            "<d:multistatus xmlns:d=\"DAV:\"/>";
+    }
+
+    // connect: validates against OCS cloud/user, stores user + auth_header.
+    Json::Value ca;
+    ca["user"] = "agent";
+    ca["app_password"] = "apw-123";
+    auto r = fx.runtime->ExecuteAction("testpkg", "connect", "agent", ca);
+    Assert(r["success"].asBool(), "connect succeeds against OCS cloud/user shape");
+
+    // files list dir: dir + file rows parse.
+    Json::Value fa;
+    fa["path"] = "sub/";
+    r = fx.runtime->ExecuteAction("testpkg", "files list dir", "agent", fa);
+    Assert(r["success"].asBool() && r["data"].size() == 2,
+           "files list dir: 2 rows");
+    Assert(r["data"][1]["name"].asString() == "notes.txt" &&
+               r["data"][1]["size"].asInt() == 20,
+           "files list dir: file row name+size");
+
+    // recordings list: room dirs only, root row skipped.
+    r = fx.runtime->ExecuteAction("testpkg", "recordings list", "agent",
+                                  Json::Value());
+    Assert(r["success"].asBool() && r["data"].size() == 1 &&
+               r["data"][0]["room"].asString() == "d7vv2vaa",
+           "recordings list: room dir parsed, root skipped");
+
+    // share list: OCS rows.
+    r = fx.runtime->ExecuteAction("testpkg", "share list", "agent",
+                                  Json::Value());
+    Assert(r["success"].asBool() && r["data"].size() == 1 &&
+               r["data"][0]["token"].asString() == "abc123",
+           "share list: OCS share row parsed");
+
+    // share delete: script-composed OCS DELETE (default 200 body tolerated).
+    Json::Value sd;
+    sd["id"] = "12";
+    r = fx.runtime->ExecuteAction("testpkg", "share delete", "agent", sd);
+    Assert(r["success"].asBool(), "share delete executed");
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        Assert(fx.server.lastMethod == "DELETE" &&
+                   fx.server.lastPath.find("/shares/12") != std::string::npos,
+               "share delete wire: DELETE /shares/12");
+    }
+
+    // deck boards / stacks.
+    r = fx.runtime->ExecuteAction("testpkg", "deck boards", "agent",
+                                  Json::Value());
+    Assert(r["success"].asBool() && r["data"].size() == 2 &&
+               r["data"][0]["title"].asString() == "Roadmap",
+           "deck boards: 2 boards parsed");
+    Json::Value ds;
+    ds["board"] = "7";
+    r = fx.runtime->ExecuteAction("testpkg", "deck stacks", "agent", ds);
+    Assert(r["success"].asBool() && r["data"].size() == 2 &&
+               r["data"][0]["cards"].size() == 1 &&
+               r["data"][0]["cards"][0]["title"].asString() == "Ship v0.4.0",
+           "deck stacks: nested cards parsed");
+
+    // deck card create: script-composed POST with json.encode body.
+    Json::Value dcc;
+    dcc["board"] = "7";
+    dcc["stack"] = "21";
+    dcc["title"] = "Test card";
+    r = fx.runtime->ExecuteAction("testpkg", "deck card create", "agent", dcc);
+    Assert(r["success"].asBool() &&
+               r["output"].asString().find("card 102") != std::string::npos,
+           "deck card create: id+title echoed");
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        Assert(fx.server.lastMethod == "POST" &&
+                   fx.server.lastBody.find("Test card") != std::string::npos,
+               "deck card create wire: POST + json body");
+    }
+
+    // deck card update: loud fail on no fields; title-only PUT.
+    Json::Value du;
+    du["board"] = "7";
+    du["stack"] = "21";
+    du["card"] = "101";
+    r = fx.runtime->ExecuteAction("testpkg", "deck card update", "agent", du);
+    Assert(!r["success"].asBool() &&
+               r["output"].asString().find("nothing to update") !=
+                   std::string::npos,
+           "deck card update: loud fail when no fields");
+    du["title"] = "Renamed";
+    r = fx.runtime->ExecuteAction("testpkg", "deck card update", "agent", du);
+    Assert(r["success"].asBool(), "deck card update executed");
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        Assert(fx.server.lastMethod == "PUT" &&
+                   fx.server.lastBody.find("Renamed") != std::string::npos,
+               "deck card update wire: PUT + field");
+    }
+
+    // deck card move: PUT with stackId.
+    Json::Value dm;
+    dm["board"] = "7";
+    dm["stack"] = "21";
+    dm["card"] = "101";
+    dm["to_stack"] = "22";
+    r = fx.runtime->ExecuteAction("testpkg", "deck card move", "agent", dm);
+    Assert(r["success"].asBool(), "deck card move executed");
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        Assert(fx.server.lastBody.find("stackId") != std::string::npos,
+               "deck card move wire: stackId body");
+    }
+
+    // deck card delete (clean args — unknown-arg validation rejects to_stack).
+    Json::Value dcd;
+    dcd["board"] = "7";
+    dcd["stack"] = "21";
+    dcd["card"] = "101";
+    r = fx.runtime->ExecuteAction("testpkg", "deck card delete", "agent", dcd);
+    Assert(r["success"].asBool(), "deck card delete executed");
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        Assert(fx.server.lastMethod == "DELETE", "deck card delete wire");
+    }
+
+    // note get.
+    Json::Value ng;
+    ng["id"] = "42";
+    r = fx.runtime->ExecuteAction("testpkg", "note get", "agent", ng);
+    Assert(r["success"].asBool() &&
+               r["data"]["content"].asString() == "hello note",
+           "note get: content parsed");
+
+    // note update: loud fail on no fields; title-only PUT.
+    Json::Value nu;
+    nu["id"] = "42";
+    r = fx.runtime->ExecuteAction("testpkg", "note update", "agent", nu);
+    Assert(!r["success"].asBool() &&
+               r["output"].asString().find("nothing to update") !=
+                   std::string::npos,
+           "note update: loud fail when no fields");
+    nu["title"] = "Renamed note";
+    r = fx.runtime->ExecuteAction("testpkg", "note update", "agent", nu);
+    Assert(r["success"].asBool(), "note update executed");
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        Assert(fx.server.lastMethod == "PUT", "note update wire: PUT");
+    }
+
+    // note delete (uncanned path -> default 200 body tolerated).
+    Json::Value nd;
+    nd["id"] = "43";
+    r = fx.runtime->ExecuteAction("testpkg", "note delete", "agent", nd);
+    Assert(r["success"].asBool(), "note delete executed (200-tolerant)");
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        Assert(fx.server.lastMethod == "DELETE" &&
+                   fx.server.lastPath.find("/notes/43") != std::string::npos,
+               "note delete wire");
+    }
+
+    // event query: REPORT verb + interpolated time-range XML; ics parsed.
+    Json::Value eq;
+    eq["calendar"] = "personal";
+    eq["start"] = "20261116T000000Z";
+    eq["end"] = "20261116T235959Z";
+    r = fx.runtime->ExecuteAction("testpkg", "event query", "agent", eq);
+    Assert(r["success"].asBool() && r["data"].size() == 1 &&
+               r["data"][0]["summary"].asString() == "Standup" &&
+               r["data"][0]["uid"].asString() == "standup-1" &&
+               r["data"][0]["dtstart"].asString() == "20261116T080000Z",
+           "event query: uid/summary/dtstart parsed from calendar-data");
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        Assert(fx.server.lastMethod == "REPORT",
+               "event query wire: REPORT verb");
+        Assert(fx.server.lastBody.find("start=\"20261116T000000Z\"") !=
+                   std::string::npos &&
+                   fx.server.lastBody.find("end=\"20261116T235959Z\"") !=
+                       std::string::npos,
+               "event query wire: time-range interpolated into XML body");
+    }
+
+    // event query: zero responses -> loud fail, not empty success.
+    eq["calendar"] = "empty";
+    r = fx.runtime->ExecuteAction("testpkg", "event query", "agent", eq);
+    Assert(!r["success"].asBool() &&
+               r["output"].asString().find("no response rows") !=
+                   std::string::npos,
+           "event query: loud fail on empty multistatus");
+
+    // event delete: declarative DELETE on the .ics resource.
+    Json::Value ed;
+    ed["calendar"] = "personal";
+    ed["uid"] = "standup-1";
+    r = fx.runtime->ExecuteAction("testpkg", "event delete", "agent", ed);
+    Assert(r["success"].asBool(), "event delete executed");
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        Assert(fx.server.lastMethod == "DELETE" &&
+                   fx.server.lastPath.find("standup-1.ics") !=
+                       std::string::npos,
+               "event delete wire: .ics path");
+    }
+
+    // activity feed: OCS rows parsed.
+    Json::Value af;
+    af["limit"] = 20;
+    r = fx.runtime->ExecuteAction("testpkg", "activity feed", "agent", af);
+    Assert(r["success"].asBool() && r["data"].size() == 1 &&
+               r["data"][0]["subject"].asString() == "You attended a call",
+           "activity feed: OCS row parsed");
+
+    return 0;
+}
+
+// v0.5.0 (A2): talk send — text into a Talk room via the OCS spreed chat
+// API. Scripts VERBATIM from the nextcloud package manifest (source repo:
+// railstracks/animus-package-nextcloud; no longer in-tree) (connect + talk
+// send). Pins the wire truth (POST + chat path + body carrying the message),
+// the OCS envelope parse, and the loud failure on a non-OCS body.
+int TestNextcloudTalkSend() {
+    Fixture fx;
+    const std::string extra = R"nk({"name":"connect","kind":"action","description":"Validate an app password against the instance and store the precomputed Authorization header and display name (display_name state). Get the app password from the animus-agent account (Settings \u2192 Security \u2192 Devices & sessions).","parameters":{"user":{"type":"string","required":true},"app_password":{"type":"string","required":true,"secret":true}},"script":"function run(ctx) local h = 'Basic '..b64.encode(ctx.args.user..':'..ctx.args.app_password) local r = ctx.http.get(ctx.package.get_state('base_url')..'/ocs/v2.php/cloud/user?format=json', {headers = {['Authorization'] = h, ['OCS-APIREQUEST'] = 'true', ['Accept'] = 'application/json'}}) if r.status ~= 200 then return {success = false, output = 'connect failed: HTTP '..tostring(r.status)..(r.error and (' - '..tostring(r.error)) or '')} end local o = r.json and r.json.ocs if not o or not o.data or not o.data.id then return {success = false, output = 'connect failed: unexpected OCS payload (HTTP '..tostring(r.status)..')'} end local ok1 = ctx.package.set_state('user', ctx.args.user) local ok2 = ctx.package.set_state('auth_header', h) local ok3 = ctx.package.set_state('display_name', tostring(o.data['display-name'] or '')) if not ok1 or not ok2 or not ok3 then return {success = false, output = 'connect failed: state persist error'} end return {output = 'connected as '..o.data.id..' ('..tostring(o.data['display-name'])..')', data = {user_id = o.data.id}} end"},{"name":"talk send","kind":"action","description":"Send a text message into a Talk room (OCS spreed chat API). token is the room token (watch_tokens, recordings list, or share rows). Write - per-invocation #126 approval applies.","parameters":{"token":{"type":"string","required":true},"message":{"type":"string","required":true}},"script":"function run(ctx) local r = ctx.http.post(ctx.package.get_state('base_url')..'/ocs/v2.php/apps/spreed/api/v1/chat/'..tostring(ctx.args.token)..'?format=json', {headers = {['Authorization'] = ctx.package.get_state('auth_header'), ['OCS-APIREQUEST'] = 'true', ['Accept'] = 'application/json', ['Content-Type'] = 'application/json'}, body = json.encode({message = ctx.args.message})}) if r.status ~= 200 and r.status ~= 201 then return {success = false, output = 'talk send failed: HTTP '..tostring(r.status)..(r.error and (' - '..tostring(r.error)) or '')} end local d = r.json and r.json.ocs and r.json.ocs.data if not d or d.id == nil then return {success = false, output = 'talk send: unexpected OCS payload (HTTP '..tostring(r.status)..')'} end return {output = 'message '..tostring(d.id)..' sent to room '..tostring(ctx.args.token), data = {id = d.id, token = d.token or ctx.args.token, actor = d.actorId, timestamp = d.timestamp}} end"})nk";
+    InstallFixturePkg(fx, extra);
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        fx.server.rawBodies["/ocs/v2.php/cloud/user"] =
+            "{\"ocs\":{\"meta\":{\"status\":\"ok\",\"statuscode\":200},"
+            "\"data\":{\"id\":\"agent\",\"display-name\":\"Agent\"}}}";
+        fx.server.rawBodies["/ocs/v2.php/apps/spreed/api/v1/chat/d7vv2vaa"] =
+            "{\"ocs\":{\"meta\":{\"status\":\"ok\",\"statuscode\":201},"
+            "\"data\":{\"id\":321,\"token\":\"d7vv2vaa\","
+            "\"actorId\":\"animus-agent\",\"actorType\":\"users\","
+            "\"timestamp\":1795000000,\"message\":\"hello room\"}}}";
+        fx.server.rawBodies["/ocs/v2.php/apps/spreed/api/v1/chat/blank"] =
+            "not-json";
+    }
+
+    // connect first: stores auth_header (office-test pattern).
+    Json::Value ca;
+    ca["user"] = "agent";
+    ca["app_password"] = "apw-123";
+    auto r = fx.runtime->ExecuteAction("testpkg", "connect", "agent", ca);
+    Assert(r["success"].asBool(), "connect succeeds (auth_header state)");
+
+    // happy path: executes, parses the envelope, wire carries the message.
+    Json::Value ts;
+    ts["token"] = "d7vv2vaa";
+    ts["message"] = "hello room";
+    r = fx.runtime->ExecuteAction("testpkg", "talk send", "agent", ts);
+    Assert(r["success"].asBool(), "talk send executed");
+    Assert(r["output"].asString().find("message 321 sent to room d7vv2vaa") !=
+               std::string::npos,
+           "talk send output names message id + room");
+    Assert(r["data"]["id"].asInt() == 321, "talk send data.id parsed");
+    Assert(r["data"]["token"].asString() == "d7vv2vaa",
+           "talk send data.token echoed");
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        Assert(fx.server.lastMethod == "POST" &&
+                   fx.server.lastPath.find(
+                       "/ocs/v2.php/apps/spreed/api/v1/chat/d7vv2vaa") !=
+                       std::string::npos,
+               "talk send wire: POST to chat path");
+        Assert(fx.server.lastBody.find("hello room") != std::string::npos,
+               "talk send wire: body carries the message");
+    }
+
+    // loud failure: non-OCS body -> named error, never silent success.
+    Json::Value bad;
+    bad["token"] = "blank";
+    bad["message"] = "x";
+    r = fx.runtime->ExecuteAction("testpkg", "talk send", "agent", bad);
+    Assert(!r["success"].asBool(), "talk send fails on non-OCS body");
+    Assert(r["output"].asString().find("unexpected OCS payload") !=
+               std::string::npos,
+           "talk send failure names the payload problem");
+    return 0;
+}
+
+// v0.6.0 (A2): talk say — voice note: TTS render -> WebDAV upload -> room
+// share with talkMetaData (voice-message + caption, caption defaults to the
+// display name). talk say + connect VERBATIM from the nextcloud package
+// manifest (source repo: railstracks/animus-package-nextcloud; no longer
+// in-tree); tts_url rides the fixture state schema (loopback default). Pins
+// all three hops, the always-attached caption, the phrase-cap loud fail, and
+// the RIFF magic guard.
+int TestNextcloudTalkSay() {
+    Fixture fx;
+    const std::string extra = R"nk({"name":"connect","kind":"action","description":"Validate an app password against the instance and store the precomputed Authorization header and display name (display_name state). Get the app password from the animus-agent account (Settings \u2192 Security \u2192 Devices & sessions).","parameters":{"user":{"type":"string","required":true},"app_password":{"type":"string","required":true,"secret":true}},"script":"function run(ctx) local h = 'Basic '..b64.encode(ctx.args.user..':'..ctx.args.app_password) local r = ctx.http.get(ctx.package.get_state('base_url')..'/ocs/v2.php/cloud/user?format=json', {headers = {['Authorization'] = h, ['OCS-APIREQUEST'] = 'true', ['Accept'] = 'application/json'}}) if r.status ~= 200 then return {success = false, output = 'connect failed: HTTP '..tostring(r.status)..(r.error and (' - '..tostring(r.error)) or '')} end local o = r.json and r.json.ocs if not o or not o.data or not o.data.id then return {success = false, output = 'connect failed: unexpected OCS payload (HTTP '..tostring(r.status)..')'} end local ok1 = ctx.package.set_state('user', ctx.args.user) local ok2 = ctx.package.set_state('auth_header', h) local ok3 = ctx.package.set_state('display_name', tostring(o.data['display-name'] or '')) if not ok1 or not ok2 or not ok3 then return {success = false, output = 'connect failed: state persist error'} end return {output = 'connected as '..o.data.id..' ('..tostring(o.data['display-name'])..')', data = {user_id = o.data.id}} end"},{"name":"talk say","kind":"action","description":"Send a voice note into a Talk room: TTS render (Piper at tts_url) -> upload (WebDAV, Talk/ root) -> room share with talkMetaData voice-message + caption (defaults to the speaker's display name - caption always attached). Phrase cap 300 chars, loud fail over - split into phrases, never slice. Writes: standing consent (conversational output class - voice substitutes text chat) - #126 per-invocation hold does not apply, audit-logged with digest.","writes":"standing","parameters":{"token":{"type":"string","required":true},"text":{"type":"string","required":true},"caption":{"type":"string"},"voice":{"type":"string"}},"script":"function run(ctx) local token = ctx.args.token or '' if token == '' then return {success = false, output = 'talk say failed: token required'} end local text = ctx.args.text or '' if #text == 0 then return {success = false, output = 'talk say failed: text required'} end if #text > 300 then return {success = false, output = 'talk say failed: phrase cap is 300 chars (keep the floor open - split into phrases, never slice) - got '..#text} end local cap = ctx.args.caption or ctx.package.get_state('display_name') or ctx.package.get_state('user') or text local t = {text = text} local v = ctx.args.voice or ctx.package.get_state('tts_voice') or '' if v ~= '' then t.voice = v end local r1 = ctx.http.post(ctx.package.get_state('tts_url')..'/synthesize', {headers = {['Content-Type'] = 'application/json'}, body = json.encode(t), timeout_s = 120}) if r1.status ~= 200 then return {success = false, output = 'talk say failed: tts HTTP '..tostring(r1.status)..(r1.error and (' - '..tostring(r1.error)) or '')} end local wav = r1.body or '' if #wav < 44 or wav:sub(1, 4) ~= 'RIFF' then return {success = false, output = 'talk say failed: no WAV returned ('..#wav..' bytes) - service error?'} end local dg = ctx.crypto.sha256(text) local fn = 'tts-'..(dg and dg:sub(1, 10) or 'phrase')..'.wav' local path = 'Talk/'..fn local r2 = ctx.http.put(ctx.package.get_state('base_url')..'/remote.php/dav/files/'..ctx.package.get_state('user')..'/'..path, {headers = {['Authorization'] = ctx.package.get_state('auth_header')}, body = wav}) if r2.status ~= 200 and r2.status ~= 201 and r2.status ~= 204 then return {success = false, output = 'talk say failed: upload HTTP '..tostring(r2.status)..(r2.error and (' - '..tostring(r2.error)) or '')} end local body = json.encode({path = path, shareType = 10, shareWith = token, talkMetaData = json.encode({messageType = 'voice-message', caption = cap})}) local r3 = ctx.http.post(ctx.package.get_state('base_url')..'/ocs/v2.php/apps/files_sharing/api/v1/shares?format=json', {headers = {['Authorization'] = ctx.package.get_state('auth_header'), ['OCS-APIREQUEST'] = 'true', ['Accept'] = 'application/json', ['Content-Type'] = 'application/json'}, body = body}) if r3.status ~= 200 and r3.status ~= 201 then return {success = false, output = 'talk say failed: share HTTP '..tostring(r3.status)..(r3.error and (' - '..tostring(r3.error)) or '')} end local sd = r3.json and r3.json.ocs and r3.json.ocs.data if not sd or sd.id == nil then return {success = false, output = 'talk say: unexpected share payload (HTTP '..tostring(r3.status)..')'} end return {output = 'voice note '..tostring(sd.id)..' sent to room '..token..' ('..#wav..' bytes, '..#text..' chars)', data = {id = sd.id, token = token, file = path, bytes = #wav, caption = cap}} end"})nk";
+    InstallFixturePkg(fx, extra);
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        fx.server.rawBodies["/ocs/v2.php/cloud/user"] =
+            "{\"ocs\":{\"meta\":{\"status\":\"ok\",\"statuscode\":200},"
+            "\"data\":{\"id\":\"agent\",\"display-name\":\"Agent\"}}}";
+        fx.server.rawBodies["/synthesize"] =
+            std::string("RIFF") + std::string(60, 'x');
+        fx.server.rawBodies["/ocs/v2.php/apps/files_sharing/api/v1/shares"] =
+            "{\"ocs\":{\"meta\":{\"status\":\"ok\",\"statuscode\":201},"
+            "\"data\":{\"id\":\"55\",\"share_type\":10,"
+            "\"uid_owner\":\"agent\",\"shareWith\":\"d7vv2vaa\","
+            "\"path\":\"/Talk\",\"token\":\"vwxyz\"}}}";
+    }
+
+    // connect (auth_header) + point tts_url at the fixture server.
+    Json::Value ca;
+    ca["user"] = "agent";
+    ca["app_password"] = "apw-123";
+    auto r = fx.runtime->ExecuteAction("testpkg", "connect", "agent", ca);
+    Assert(r["success"].asBool(), "connect succeeds (auth_header state)");
+
+    // happy path: render -> upload -> share, caption defaults to the display name.
+    Json::Value ts;
+    ts["token"] = "d7vv2vaa";
+    ts["text"] = "hello room";
+    r = fx.runtime->ExecuteAction("testpkg", "talk say", "agent", ts);
+    Assert(r["success"].asBool(), "talk say executed");
+    Assert(r["output"].asString().find("voice note 55 sent to room d7vv2vaa") !=
+               std::string::npos,
+           "talk say output names share id + room");
+    Assert(r["data"]["id"].asString() == "55", "talk say data.id parsed");
+    const std::string file = r["data"]["file"].asString();
+    Assert(file.rfind("Talk/tts-", 0) == 0 &&
+               file.rfind(".wav") == file.size() - 4,
+           "talk say data.file is a deterministic Talk/ wav path");
+    Assert(r["data"]["bytes"].asInt() == 64, "talk say data.bytes is the wav size");
+    Assert(r["data"]["caption"].asString() == "Agent",
+           "talk say caption defaults to the display name");
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        Assert(fx.server.lastMethod == "POST" &&
+                   fx.server.lastPath.find(
+                       "/ocs/v2.php/apps/files_sharing/api/v1/shares") !=
+                       std::string::npos,
+               "talk say final hop: POST to shares API");
+        Assert(fx.server.lastBody.find("voice-message") != std::string::npos &&
+                   fx.server.lastBody.find("d7vv2vaa") != std::string::npos &&
+                   fx.server.lastBody.find("Agent") != std::string::npos,
+               "talk say share body: voice-message + room + caption");
+        Assert(fx.server.lastBody.find("Talk/tts-") != std::string::npos,
+               "talk say share body carries the uploaded path");
+        Assert(fx.server.hits == 4,
+               "talk say hit the server exactly 4 times (connect + 3 hops)");
+    }
+
+    // phrase cap: loud fail BEFORE any network for the phrase.
+    Json::Value over;
+    over["token"] = "d7vv2vaa";
+    over["text"] = std::string(301, 'x');
+    r = fx.runtime->ExecuteAction("testpkg", "talk say", "agent", over);
+    Assert(!r["success"].asBool(), "talk say fails over the 300-char cap");
+    Assert(r["output"].asString().find("phrase cap") != std::string::npos,
+           "talk say cap failure names the phrase cap");
+    Assert(fx.server.hits == 4, "cap loud-fail touched no network");
+
+    // RIFF magic guard: non-WAV synthesize response fails by name.
+    {
+        std::lock_guard<std::mutex> lock(fx.server.mutex);
+        fx.server.rawBodies["/synthesize"] = "no-wav-here";
+    }
+    Json::Value bad;
+    bad["token"] = "d7vv2vaa";
+    bad["text"] = "short";
+    r = fx.runtime->ExecuteAction("testpkg", "talk say", "agent", bad);
+    Assert(!r["success"].asBool(), "talk say fails on non-WAV body");
+    Assert(r["output"].asString().find("no WAV") != std::string::npos,
+           "talk say failure names the missing WAV");
+    Assert(fx.server.hits == 5, "RIFF-guard run made exactly one tts call");
+    return 0;
+}
+
 int main() {
     std::cerr << "ApiRuntime tests:\n";
     TestInterpolation();
+    TestScriptHttpUpload();
+    TestSttPackage();
+    TestTtsPackage();
+    TestScriptHttpUploadFilesFrom();
     TestArgsValidation();
     TestPrimaryTransport();
+    TestNextcloudRecordingCommands();
+    TestNextcloudOfficeCommands();
+    TestNextcloudTalkSend();
+    TestNextcloudTalkSay();
     TestSandboxStateAndSecrets();
     TestEgressControl();
     TestSandboxGlobals();
@@ -1421,6 +2395,7 @@ int main() {
     TestFilesResultPaths();
     TestHttpTimeoutOption();
     TestWritesGate();
+    TestWritesStanding();
     TestLongpollPostBody();
     TestLongpollRawBody();
     TestCryptoPrimitives();

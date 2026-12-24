@@ -59,6 +59,7 @@ namespace ontology { class OntologyStore; }
 class SessionManager;
 class GallivantingStore;
 class NodeManager;
+class CortexManager;
 class FederationKeys;
 class ScriptStore;
 class FilesystemScriptLoader;
@@ -180,6 +181,7 @@ public:
     ontology::OntologyStore* m_ontologyStore{nullptr};
     AgentStore* m_agentStore{nullptr};
     NodeManager* m_nodeManager{nullptr};
+    CortexManager* m_cortexManager{nullptr};
     SyncStore* m_syncStore{nullptr};            // #78 P1b outbox/LWW
     FederationKeys* m_federationKeys{nullptr};  // #274 epoch DEK envelopes
     NodeIdentity* m_nodeIdentity{nullptr};      // #182 fed-secrets X25519 identity
@@ -221,6 +223,7 @@ public:
     }
     void SetToolRegistry(ToolRegistry* reg) { m_toolRegistry = reg; }
     void SetNodeManager(NodeManager* nm) { m_nodeManager = nm; }
+    void SetCortexManager(CortexManager* cm) { m_cortexManager = cm; }
     void SetSyncStore(SyncStore* store) { m_syncStore = store; }
     void SetFederationKeys(FederationKeys* keys) { m_federationKeys = keys; }
     void SetNodeIdentity(NodeIdentity* id) { m_nodeIdentity = id; }

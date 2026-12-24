@@ -21,6 +21,14 @@ public:
     struct Response {
         int status_code{0};
         std::map<std::string, std::string> headers;
+        // Every Set-Cookie line of the response chain in wire order, as
+        // sent: "name=value; Path=/; Secure; HttpOnly". `headers` is a
+        // map keyed by lower-cased name and keeps only the LAST line of
+        // a repeated header, and one response may set several cookies
+        // (Talk sets four on a room join) — a cookie jar needs all of
+        // them. Values are credentials: never log them. Empty when the
+        // response set no cookies.
+        std::vector<std::string> set_cookie_headers;
         std::string body;
         uint64_t elapsed_ms{0};
         std::string content_type;
@@ -80,5 +88,18 @@ private:
     /// Check if a hostname refers to a private/internal address.
     bool IsPrivateHostname(const std::string& hostname) const;
 };
+
+/// Cookie-header value for a set of Set-Cookie lines (e.g.
+/// HttpClient::Response::set_cookie_headers). Pure: no jar, no clock, no
+/// network.
+///
+/// Each line contributes its name=value pair; attributes (Path, Secure,
+/// HttpOnly, SameSite, Expires, Domain, ...) are dropped. A name that is
+/// set again keeps its first position and takes the latest value — the
+/// cookie-jar rule, so the result never repeats a name. Lines without a
+/// name=value pair are skipped. Returns "" when nothing usable is in the
+/// input: callers then send no Cookie header at all.
+std::string BuildCookieHeader(
+    const std::vector<std::string>& setCookieValues);
 
 } // namespace animus::kernel

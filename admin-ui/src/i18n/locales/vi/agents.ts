@@ -32,6 +32,7 @@ export const agents = {
         identity: 'Danh tính',
         model: 'người mẫu',
         reasoning: 'Lý luận',
+        active: "Chế độ chủ động",
         budget: 'Ngân sách',
         tools: 'Công cụ'
       },
@@ -81,6 +82,25 @@ export const agents = {
       enableAll: 'Bật tất cả',
       clearAll: 'Xóa tất cả',
       noToolsLoaded: 'Không có công cụ nào được tải. Khởi động kernel để đăng ký công cụ.',
+      activeEnabled: "Chế độ chủ động",
+      activeEnabledHint: "Vòng lặp bước riêng của agent: chạy một bước, chờ, rồi chạy bước tiếp theo. Nó không nhận tin nhắn.",
+      activeIntro: "Khi bật, agent duy trì một phiên riêng và chạy nó mà không ai nhắn tin, dùng các công cụ của agent này. Đặt các con số bên dưới trước khi bật — chúng được lưu cùng agent.",
+      activeCooldown: "Thời gian chờ giữa các bước (ms)",
+      activeCooldownHint: "Chờ bao lâu sau khi một bước kết thúc trước khi bước kế tiếp bắt đầu. 0 = không chờ.",
+      activeMaxSteps: "Số bước mỗi phiên chủ động",
+      activeMaxStepsHint: "Phiên chủ động được lưu trữ sau số bước này và agent giữ trạng thái dừng cho đến khi công tắc này được tắt rồi bật lại. 0 = không giới hạn.",
+      activeDailyStepBudget: "Số bước mỗi ngày",
+      activeDailyStepBudgetHint: "Số bước agent này có thể chạy trong một ngày UTC. 0 = không giới hạn.",
+      activeMaxCompletionTokens: "Số token hoàn thành tối đa mỗi bước",
+      activeMaxCompletionTokensHint: "Mỗi lần gọi mô hình, bao gồm cả suy luận. 0 = mặc định của nhà cung cấp.",
+      activeModel: "Ghi đè mô hình cho phiên chủ động",
+      activeModelHint: "Để trống để dùng mô hình của agent này. Nếu không, dùng «provider/model_id», hoặc id mô hình ở nhà cung cấp của agent này.",
+      activeMission: "Nhiệm vụ",
+      activeMissionHint: "Tin nhắn duy nhất mà phiên chủ động nhận được. Để trống để dùng nhiệm vụ mặc định của kernel.",
+      activeWarningTitle: "Bật chế độ chủ động?",
+      activeWarningBody: "Agent này sẽ bắt đầu một phiên riêng và liên tục chạy các bước — mỗi bước là một lần chạy đầy đủ chuỗi của nó — cho đến khi bạn tắt nó, đạt giới hạn bước, hoặc hết bước trong ngày.",
+      activeWarningAdvice: "Nó hành động bằng các công cụ của agent này theo sáng kiến riêng. Thời gian chờ 0 chạy các bước liên tiếp.",
+      activeWarningConfirm: "Bật",
       create: 'Tạo',
       save: 'Lưu',
       cancel: 'Hủy bỏ'
@@ -90,6 +110,7 @@ export const agents = {
     deleteSuccess: 'Đặc vụ "{id}" đã bị xóa.',
     errors: {
       loadFailed: 'Không thể tải đại lý',
-      providerModelRequired: 'Nhà cung cấp và mô hình là bắt buộc.'
+      providerModelRequired: 'Nhà cung cấp và mô hình là bắt buộc.',
+      activeLimits: "Nhập một số nguyên từ 0 trở lên (0 = không giới hạn).",
     }
   } as const;

@@ -84,6 +84,15 @@ public:
     // No-op for in-memory stores.
     virtual void FlushSession(SessionId id) = 0;
 
+    // #295: forget the object this store hands out for `id` — the one its
+    // FlushSession persists — and touch no row. For a session whose row was
+    // removed or replaced behind the store's back, by SQL: FlushSession
+    // persists the first object cached for an id, so one that is stale must
+    // not stay where a later flush of the id finds it. False when no object
+    // was cached: a store with no cache apart from its rows has nothing to
+    // forget.
+    virtual bool ForgetObject(SessionId id) { return false; }
+
     // Query unprocessed session turns directly from DB (bypasses in-memory cache).
     // Returns {session_id, turn_id, role, content} tuples for turns where
     // intake_processed = 0 and the session's agent_id matches (or agentId is empty).
@@ -139,6 +148,24 @@ public:
             if (s->Key().conversation_id != conversationId) continue;
             if (!best || s->LastActiveUnixMs() > best->LastActiveUnixMs())
                 best = s;
+        }
+        return best;
+    }
+
+    // #295: the live session of the one type an agent has at most one of —
+    // the Active session. Null when the agent has none, or only archived
+    // ones; the most recently active one wins if there are several. This is
+    // a lookup that is written through: a store with a cache returns the
+    // object its FlushSession persists. The default scans live sessions.
+    virtual std::shared_ptr<Session> FindLiveByTypeAndAgent(
+            const std::string& sessionType, const std::string& agentId) {
+        std::shared_ptr<Session> best;
+        for (auto& s : List()) {
+            if (s->IsTerminated() || s->SessionType() != sessionType ||
+                s->AgentId() != agentId) {
+                continue;
+            }
+            if (!best || s->LastActiveUnixMs() > best->LastActiveUnixMs()) best = s;
         }
         return best;
     }

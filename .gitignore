@@ -1,6 +1,7 @@
 # Build artifacts
 /build/
 /cmake-build-*/
+/build-clean/
 /CMakeFiles/
 /CMakeCache.txt
 /CTestTestfile.cmake

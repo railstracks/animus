@@ -23,6 +23,7 @@
 #include "animus_kernel/ChannelManager.h"
 #include "animus_kernel/MessageQueue.h"
 #include "animus_kernel/tools/ProjectTool.h"
+#include "animus_kernel/ActiveRuntime.h"
 
 namespace animus::kernel {
 
@@ -40,6 +41,7 @@ class PeerSyncService;
 class Scheduler;
 class ConsolidationPipeline;
 class NodeManager;
+class CortexManager;
 
 namespace module { class ModuleManager; }
 namespace memory {
@@ -84,6 +86,10 @@ public:
     void Stop();
 
     bool IsRunning() const;
+
+    // #295: the active-mode runtime, once Start() has built it. Null before
+    // that and after the destructor.
+    ActiveRuntime* Active() const { return m_activeRuntime.get(); }
 
     jobs::JobSystem& Jobs();
     SessionManager& Sessions();
@@ -192,12 +198,19 @@ private:
     ::animus::kernel::llm::LLMProviderRegistry* m_providerRegistry; // LLM provider factory
     ChainRunner* m_chainRunner;               // chain execution pipeline
     CompactionService* m_compactionService{nullptr}; // session context compaction
+    // #295 active mode — the loop's runtime half, and what it reads about
+    // providers. Both built at the end of Start(); the runtime is stopped
+    // first in Stop() and freed before the chain runner in the destructor.
+    class ActiveSource;
+    std::unique_ptr<ActiveSource> m_activeSource{nullptr};
+    std::unique_ptr<ActiveRuntime> m_activeRuntime{nullptr};
     memory::MemoryStore* m_memoryStore;           // constitutional memory layers
     memory::MemoryFileStore* m_memoryFileStore{nullptr}; // raw artifact memory files
     memory::MemorySearch* m_memorySearch{nullptr}; // unified memory search
     ontology::OntologyStore* m_ontologyStore{nullptr}; // semantic ontology memory
     EmbeddingService* m_embeddingService{nullptr};   // in-process embedding model
     NodeManager* m_nodeManager{nullptr};             // external node manager
+    CortexManager* m_cortexManager{nullptr};         // cortex device registry (#394)
     DiaryStore* m_diaryStore{nullptr};           // per-agent diary store
     GallivantingStore* m_gallivantingStore{nullptr}; // gallivanting thread/session store
     SessionNotesStore* m_sessionNotesStore{nullptr}; // per-session persistent notes

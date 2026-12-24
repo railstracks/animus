@@ -38,6 +38,9 @@ struct ApiPackage {
                                      // template path is already #106-bound)
     std::string egress_hosts;        // JSON array of allowed host patterns (#25);
                                      // derived from url templates when undeclared
+    std::string files_from;          // JSON array of sibling package names whose
+                                     // files areas uploads may read via
+                                     // "<pkg>/<slug>" refs (#69); "" = not declared
     std::string approval_status;     // #25 gate: "pending" | "approved" | "rejected";
                                      // "" (NULL) = pre-gate row, grandfathered by sweep
     std::string content_hash;        // SHA256 of the canonical content projection;
@@ -66,6 +69,10 @@ struct ApiPackageCommand {
     std::string parameters;          // JSON object (actions only), default "{}"
     std::string request;             // JSON object or "" (script-only actions)
     std::string script;              // Lua; defines run(ctx)
+    bool writesStanding{false};      // "writes":"standing" — conversational output
+                                     // class: script writes pass the #126
+                                     // per-invocation gate (consent = manifest
+                                     // approval at install; digest audit-logged)
 };
 
 struct ApiPackageConnection {

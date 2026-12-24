@@ -1,9 +1,11 @@
 #include "animus_kernel/PromptAssembler.h"
+#include "animus_kernel/Log.h"
 #include <ctime>
 #include <cstdio>
 #include <cstdint>
 #include "animus_kernel/Session.h"
 #include "animus_kernel/TokenEstimate.h"
+#include "animus_kernel/ToolCallSanitizer.h"
 
 #include <chrono>
 
@@ -34,13 +36,29 @@ std::size_t TokenEstimator::EstimateMessages(const std::vector<llm::LLMMessage>&
     return total;
 }
 
+bool PromptAssembler::IsReplayableTurn(const SessionTurn& turn) {
+    if (turn.is_summary) return false;
+    if (turn.is_compacted) return false;
+    // Thinking-only: no content and no tool calls.
+    return !(turn.content.empty() && turn.tool_calls.empty());
+}
+
+std::size_t PromptAssembler::CountReplayableTurns(const std::vector<SessionTurn>& turns) {
+    std::size_t count = 0;
+    for (const auto& turn : turns) {
+        if (IsReplayableTurn(turn)) ++count;
+    }
+    return count;
+}
+
 PromptAssemblyResult PromptAssembler::BuildFromAccess(
     const SessionAccess& session,
     const std::string& userMessage,
     const std::string& systemPrompt,
     const std::string& modelId,
     std::size_t contextWindowTokens,
-    float compactionThreshold) const {
+    float compactionThreshold,
+    int maxTokens) const {
 
     return Build(
         session.Turns(),
@@ -49,7 +67,8 @@ PromptAssemblyResult PromptAssembler::BuildFromAccess(
         systemPrompt,
         modelId,
         contextWindowTokens,
-        compactionThreshold);
+        compactionThreshold,
+        maxTokens);
 }
 
 PromptAssemblyResult PromptAssembler::Build(
@@ -59,13 +78,15 @@ PromptAssemblyResult PromptAssembler::Build(
     const std::string& systemPrompt,
     const std::string& modelId,
     std::size_t contextWindowTokens,
-    float compactionThreshold) const {
+    float compactionThreshold,
+    int maxTokens) const {
 
     PromptAssemblyResult result;
     result.request.model = modelId;
     result.request.temperature = 0.7f;
     result.request.stream = true;
-    result.request.max_tokens = -1;
+    // <= 0 means no cap was asked for: the provider's own default stands.
+    result.request.max_tokens = maxTokens > 0 ? maxTokens : -1;
 
     // 1. System prompt
     if (!systemPrompt.empty()) {
@@ -89,6 +110,34 @@ PromptAssemblyResult PromptAssembler::Build(
     // block, but they still anchor time on long gaps. Metadata renders as a
     // delimited block (Author/Timestamp/====) so channel metadata never
     // shares a line with message text.
+
+    // #307 replay-side validation: sessions persisted before the persist-side
+    // fix can still carry a poisoned assistant turn (malformed tool-call
+    // arguments). Providers validate tool-call arguments on ingestion and
+    // reject the whole request with HTTP 400 — so the wire copy is repaired
+    // here, on every render, until a clean turn is persisted. Sanitized calls
+    // record per-call evidence markers on the turn metadata (display data).
+    // The render loop iterates local copies; the caller's turn list is read-only.
+    std::vector<SessionTurn> localTurns = turns;
+    {
+        ToolCallSanitizeStats replayStats;
+        for (auto& turn : localTurns) {
+            if (turn.role != "assistant" || turn.tool_calls.empty()) {
+                continue;
+            }
+            SanitizeToolCallArgs(turn.tool_calls, replayStats);
+            if (replayStats.sanitized_count > 0) {
+                turn.metadata = MergeSanitizeMarkersIntoMetadata(
+                    turn.metadata, replayStats);
+                for (const auto& note : replayStats.notes) {
+                    ALOG_WARNING("chain",
+                                 "#307 replay-side sanitized tool-call arguments: "
+                                     << note);
+                }
+            }
+            replayStats = ToolCallSanitizeStats{};
+        }
+    }
     auto stampMs = [](std::uint64_t ms) -> std::string {
         std::time_t secs = static_cast<std::time_t>(ms / 1000);
         std::tm tm{};
@@ -103,13 +152,11 @@ PromptAssemblyResult PromptAssembler::Build(
     std::uint64_t lastRenderedMs = 0;
     std::size_t headerTokens = 0;  // #133: header cost, folded into accounting below
     constexpr std::uint64_t kAttributionGapMs = 600'000;  // 10 min
-    for (const auto& turn : turns) {
-        if (turn.is_summary) continue;
-        if (turn.is_compacted) continue;
 
-        // Skip thinking-only turns (turns with no content and no tool_calls).
-        // thinking_content is a display-only property — never sent to the LLM.
-        if (turn.content.empty() && turn.tool_calls.empty()) continue;
+    for (const auto& turn : localTurns) {
+        // Summary markers, compacted-away turns and thinking-only turns are
+        // never sent to the LLM (thinking_content is display-only).
+        if (!IsReplayableTurn(turn)) continue;
 
         // #179: attribution metadata block (speaker on change, timestamp on
         // gap). Author line only on attributed turns — no empty Author line
@@ -160,10 +207,8 @@ PromptAssemblyResult PromptAssembler::Build(
     }
 
     // Compute session turn tokens (already assembled above)
-    for (const auto& turn : turns) {
-        if (turn.is_summary) continue;
-        if (turn.is_compacted) continue;
-        if (turn.content.empty() && turn.tool_calls.empty()) continue;
+    for (const auto& turn : localTurns) {
+        if (!IsReplayableTurn(turn)) continue;
         if (turn.token_count > 0) {
             result.session_turns_tokens += turn.token_count + 4;
         } else {
@@ -184,7 +229,7 @@ PromptAssemblyResult PromptAssembler::Build(
         const std::size_t budget = static_cast<std::size_t>(
             static_cast<float>(contextWindowTokens) * compactionThreshold);
 
-        if (result.total_tokens > budget && turns.size() > 4) {
+        if (result.total_tokens > budget && localTurns.size() > 4) {
             result.needs_compaction = true;
         }
     }

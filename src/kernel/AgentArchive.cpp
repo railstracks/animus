@@ -436,7 +436,9 @@ std::string AgentArchiveWriter::Write(const std::string& agentId,
             "consolidation_tool_budget, enabled_tools, tool_configs, "
             "diary_secret, pad_context, created_at_unix_ms, updated_at_unix_ms, "
             "intake_provider, intake_model, review_provider, review_model, "
-            "session_report_provider, session_report_model "
+            "session_report_provider, session_report_model, "
+            "active_enabled, active_model, active_cooldown_ms, active_mission_text, "
+            "active_max_steps, active_daily_step_budget, active_max_completion_tokens "
             "FROM agents WHERE agent_id = ?");
         if (!stmt) return "failed to query agent";
         stmt->BindText(1, agentId);
@@ -452,7 +454,9 @@ std::string AgentArchiveWriter::Write(const std::string& agentId,
             "consolidation_tool_budget", "enabled_tools", "tool_configs",
             "diary_secret", "pad_context", "created_at_unix_ms", "updated_at_unix_ms",
             "intake_provider", "intake_model", "review_provider", "review_model",
-            "session_report_provider", "session_report_model"
+            "session_report_provider", "session_report_model",
+            "active_enabled", "active_model", "active_cooldown_ms", "active_mission_text",
+            "active_max_steps", "active_daily_step_budget", "active_max_completion_tokens"
         };
         Json::Value agentObj = RowToJson(stmt.get(), agentCols);
         Json::StreamWriterBuilder wb;
@@ -780,6 +784,29 @@ std::string AgentArchiveReader::Read(const std::string& archivePath,
     // 4. Auto-generated (DB-assigned on insert)
     std::string agentId = targetAgentId.empty() ? sourceAgentId : targetAgentId;
 
+    // #295: Replace wipes the agent's sessions by SQL. An Active session
+    // that is live has a worker writing it, and a flush is an upsert: the
+    // wipe would be undone behind the import's back, and turns written
+    // through the old object could land on a session the import created
+    // under the same id. Refuse, as the agent delete route refuses a live
+    // session, and say how to clear it.
+    if (mode == ImportMode::Replace) {
+        auto live = m_store->Prepare(
+            "SELECT COUNT(*) FROM sessions WHERE agent_id = ? AND session_type = 'active' "
+            "AND terminated = 0");
+        if (live) {
+            live->BindText(1, agentId);
+            if (live->Step() && live->ColumnInt64(0) > 0) {
+                ALOG_ERROR("archive", "replace import refused: agent " << agentId
+                          << " has a live Active session (#295)");
+                return "agent " + agentId + " has a live Active session (active mode is on): "
+                       "switch active.enabled off -- it archives once the chain running ends -- "
+                       "then import again. Replace wipes sessions, and a worker would write "
+                       "this one back.";
+            }
+        }
+    }
+
     // Handle import mode
     if (mode == ImportMode::Replace) {
         m_store->Exec("DELETE FROM observations WHERE agent_id = '" + agentId + "'");
@@ -849,6 +876,12 @@ std::string AgentArchiveReader::Read(const std::string& archivePath,
         if (Json::parseFromStream(rb, as, &agentJson, &errs)) {
             ALOG_INFO("archive", "agent.json parsed, member names: " << agentJson.getMemberNames().size());
             agentJson["agent_id"] = agentId;
+            // #295: importing an archive never switches an active loop on.
+            // Enabling is the deliberate, warned toggle, so the switch is
+            // dropped here: a fresh insert then takes the column default (off)
+            // and an existing record's own switch is left untouched. The other
+            // six active fields travel with the record.
+            agentJson.removeMember("active_enabled");
 
             auto check = m_store->Prepare("SELECT agent_id FROM agents WHERE agent_id = ?");
             bool exists = false;

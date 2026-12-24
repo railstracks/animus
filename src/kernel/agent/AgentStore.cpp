@@ -340,6 +340,23 @@ void AgentStore::EnsureSchema() {
         if (!schema::ColumnExists(m_store, "agents", "max_tool_result_chars"))
             m_store->Exec("ALTER TABLE agents ADD COLUMN max_tool_result_chars INTEGER NOT NULL DEFAULT 75000");
 
+        // Active mode (#295). Appended, never mid-table: every reader of the
+        // agents table addresses columns by name or by this same tail.
+        if (!schema::ColumnExists(m_store, "agents", "active_enabled"))
+            m_store->Exec("ALTER TABLE agents ADD COLUMN active_enabled INTEGER NOT NULL DEFAULT 0");
+        if (!schema::ColumnExists(m_store, "agents", "active_model"))
+            m_store->Exec("ALTER TABLE agents ADD COLUMN active_model TEXT NOT NULL DEFAULT ''");
+        if (!schema::ColumnExists(m_store, "agents", "active_cooldown_ms"))
+            m_store->Exec("ALTER TABLE agents ADD COLUMN active_cooldown_ms INTEGER NOT NULL DEFAULT 0");
+        if (!schema::ColumnExists(m_store, "agents", "active_mission_text"))
+            m_store->Exec("ALTER TABLE agents ADD COLUMN active_mission_text TEXT NOT NULL DEFAULT ''");
+        if (!schema::ColumnExists(m_store, "agents", "active_max_steps"))
+            m_store->Exec("ALTER TABLE agents ADD COLUMN active_max_steps INTEGER NOT NULL DEFAULT 20");
+        if (!schema::ColumnExists(m_store, "agents", "active_daily_step_budget"))
+            m_store->Exec("ALTER TABLE agents ADD COLUMN active_daily_step_budget INTEGER NOT NULL DEFAULT 200");
+        if (!schema::ColumnExists(m_store, "agents", "active_max_completion_tokens"))
+            m_store->Exec("ALTER TABLE agents ADD COLUMN active_max_completion_tokens INTEGER NOT NULL DEFAULT 2000");
+
         // Migration: reset context_window from old default (128000) to 0 (uncapped).
         // The old default was set when context_window was a legacy field. Now it's
         // the single agent-level context limit. 0 means "use provider/model limit".
@@ -353,6 +370,21 @@ void AgentStore::EnsureSchema() {
 // ============================================================================
 // Row mapping
 // ============================================================================
+
+// Active mode columns (#295): appended to every agents SELECT in one fixed
+// order after max_tool_result_chars, and read here so the three SELECTs
+// cannot drift apart.
+static constexpr int kActiveEnabledCol = 40;
+
+static void ReadActiveColumns(IStatement& stmt, int firstCol, AgentActiveConfig* out) {
+    out->enabled = stmt.ColumnInt64(firstCol) != 0;
+    out->model = stmt.ColumnText(firstCol + 1);
+    out->cooldownMs = static_cast<std::uint32_t>(stmt.ColumnInt64(firstCol + 2));
+    out->missionText = stmt.ColumnText(firstCol + 3);
+    out->maxSteps = static_cast<std::uint32_t>(stmt.ColumnInt64(firstCol + 4));
+    out->dailyStepBudget = static_cast<std::uint32_t>(stmt.ColumnInt64(firstCol + 5));
+    out->maxCompletionTokens = static_cast<std::uint32_t>(stmt.ColumnInt64(firstCol + 6));
+}
 
 Agent AgentStore::RowToAgent(
         int64_t id, const std::string& idStr,
@@ -432,7 +464,9 @@ std::vector<Agent> AgentStore::List() {
         "enabled_tools, tool_configs, allowed_nodes, session_report_token_budget, "
         "created_at_unix_ms, updated_at_unix_ms, diary_secret, "
         "intake_provider, intake_model, review_provider, review_model, "
-        "session_report_provider, session_report_model, max_turn_age_days, max_tool_result_chars "
+        "session_report_provider, session_report_model, max_turn_age_days, max_tool_result_chars, "
+        "active_enabled, active_model, active_cooldown_ms, active_mission_text, "
+        "active_max_steps, active_daily_step_budget, active_max_completion_tokens "
         "FROM agents ORDER BY created_at_unix_ms ASC");
     if (!stmt) return result;
 
@@ -471,6 +505,7 @@ std::vector<Agent> AgentStore::List() {
         result.back().review_model = stmt->ColumnText(35);
         result.back().session_report_provider = stmt->ColumnText(36);
         result.back().session_report_model = stmt->ColumnText(37);
+        ReadActiveColumns(*stmt, kActiveEnabledCol, &result.back().active);
     }
     return result;
 }
@@ -484,7 +519,9 @@ std::optional<Agent> AgentStore::GetById(const std::string& id) {
         "enabled_tools, tool_configs, allowed_nodes, session_report_token_budget, "
         "created_at_unix_ms, updated_at_unix_ms, diary_secret, "
         "intake_provider, intake_model, review_provider, review_model, "
-        "session_report_provider, session_report_model, max_turn_age_days, max_tool_result_chars "
+        "session_report_provider, session_report_model, max_turn_age_days, max_tool_result_chars, "
+        "active_enabled, active_model, active_cooldown_ms, active_mission_text, "
+        "active_max_steps, active_daily_step_budget, active_max_completion_tokens "
         "FROM agents WHERE agent_id=?");
     if (!stmt) return std::nullopt;
     stmt->BindText(1, id);
@@ -524,6 +561,7 @@ std::optional<Agent> AgentStore::GetById(const std::string& id) {
         a.review_model = stmt->ColumnText(35);
         a.session_report_provider = stmt->ColumnText(36);
         a.session_report_model = stmt->ColumnText(37);
+        ReadActiveColumns(*stmt, kActiveEnabledCol, &a.active);
         return a;
     }
     return std::nullopt;
@@ -538,7 +576,9 @@ std::optional<Agent> AgentStore::GetByName(const std::string& name) {
         "enabled_tools, tool_configs, allowed_nodes, session_report_token_budget, "
         "created_at_unix_ms, updated_at_unix_ms, diary_secret, "
         "intake_provider, intake_model, review_provider, review_model, "
-        "session_report_provider, session_report_model, max_turn_age_days, max_tool_result_chars "
+        "session_report_provider, session_report_model, max_turn_age_days, max_tool_result_chars, "
+        "active_enabled, active_model, active_cooldown_ms, active_mission_text, "
+        "active_max_steps, active_daily_step_budget, active_max_completion_tokens "
         "FROM agents WHERE name=?");
     if (!stmt) return std::nullopt;
     stmt->BindText(1, name);
@@ -578,6 +618,7 @@ std::optional<Agent> AgentStore::GetByName(const std::string& name) {
         a.review_model = stmt->ColumnText(35);
         a.session_report_provider = stmt->ColumnText(36);
         a.session_report_model = stmt->ColumnText(37);
+        ReadActiveColumns(*stmt, kActiveEnabledCol, &a.active);
         return a;
     }
     return std::nullopt;
@@ -609,8 +650,10 @@ Agent AgentStore::Create(const Agent& agent) {
         "enabled_tools, tool_configs, allowed_nodes, session_report_token_budget, "
         "created_at_unix_ms, updated_at_unix_ms, diary_secret, "
         "intake_provider, intake_model, review_provider, review_model, "
-        "session_report_provider, session_report_model, max_turn_age_days, max_tool_result_chars) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        "session_report_provider, session_report_model, max_turn_age_days, max_tool_result_chars, "
+        "active_enabled, active_model, active_cooldown_ms, active_mission_text, "
+        "active_max_steps, active_daily_step_budget, active_max_completion_tokens) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
     if (!stmt) {
         std::cerr << "[agent-store] insert failed: " << m_store->ErrMsg() << std::endl;
         return {};
@@ -658,6 +701,13 @@ Agent AgentStore::Create(const Agent& agent) {
     stmt->BindText(37, agent.session_report_model);
     stmt->BindInt(38, static_cast<int>(agent.max_turn_age_days));
     stmt->BindInt(39, static_cast<int>(agent.budget.maxToolResultChars));
+    stmt->BindInt(40, agent.active.enabled ? 1 : 0);
+    stmt->BindText(41, agent.active.model);
+    stmt->BindInt64(42, static_cast<int64_t>(agent.active.cooldownMs));
+    stmt->BindText(43, agent.active.missionText);
+    stmt->BindInt64(44, static_cast<int64_t>(agent.active.maxSteps));
+    stmt->BindInt64(45, static_cast<int64_t>(agent.active.dailyStepBudget));
+    stmt->BindInt(46, static_cast<int>(agent.active.maxCompletionTokens));
 
     // For non-SELECT statements, Step() returns false on SQLITE_DONE.
     // Treat the operation as successful if the row is now queryable.
@@ -680,7 +730,9 @@ bool AgentStore::Update(const Agent& agent) {
         "max_chain_steps=?, max_tool_calls_per_chain=?, timeout_seconds=?, episodic_token_budget=?, semantic_token_budget=?, perspectives_token_budget=?, consolidation_tool_budget=?, memory_file_token_budget=?, ambient_context_limit=?, "
         "enabled_tools=?, tool_configs=?, allowed_nodes=?, session_report_token_budget=?, updated_at_unix_ms=?, "
         "intake_provider=?, intake_model=?, review_provider=?, review_model=?, "
-        "session_report_provider=?, session_report_model=?, max_turn_age_days=?, max_tool_result_chars=? "
+        "session_report_provider=?, session_report_model=?, max_turn_age_days=?, max_tool_result_chars=?, "
+        "active_enabled=?, active_model=?, active_cooldown_ms=?, active_mission_text=?, "
+        "active_max_steps=?, active_daily_step_budget=?, active_max_completion_tokens=? "
         "WHERE agent_id=?");
     if (!stmt) return false;
 
@@ -720,7 +772,14 @@ bool AgentStore::Update(const Agent& agent) {
     stmt->BindText(34, agent.session_report_model);
     stmt->BindInt(35, static_cast<int>(agent.max_turn_age_days));
     stmt->BindInt(36, static_cast<int>(agent.budget.maxToolResultChars));
-    stmt->BindText(37, agent.id);
+    stmt->BindInt(37, agent.active.enabled ? 1 : 0);
+    stmt->BindText(38, agent.active.model);
+    stmt->BindInt64(39, static_cast<int64_t>(agent.active.cooldownMs));
+    stmt->BindText(40, agent.active.missionText);
+    stmt->BindInt64(41, static_cast<int64_t>(agent.active.maxSteps));
+    stmt->BindInt64(42, static_cast<int64_t>(agent.active.dailyStepBudget));
+    stmt->BindInt(43, static_cast<int>(agent.active.maxCompletionTokens));
+    stmt->BindText(44, agent.id);
 
     // For non-SELECT statements, Step() returns false on SQLITE_DONE.
     // Verify success by checking that exactly one row was affected.

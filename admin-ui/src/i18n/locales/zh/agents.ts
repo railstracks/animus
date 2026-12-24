@@ -32,6 +32,7 @@ export const agents = {
         identity: '身份',
         model: '型号',
         reasoning: '推理',
+        active: '主动模式',
         budget: '预算',
         tools: '工具'
       },
@@ -81,6 +82,25 @@ export const agents = {
       enableAll: '全部启用',
       clearAll: '全部清除',
       noToolsLoaded: '未加载工具。启动内核来注册工具。',
+      activeEnabled: '主动模式',
+      activeEnabledHint: '代理自己的步骤循环：执行一步、等待、再执行下一步。它不接收消息。',
+      activeIntro: '开启后，代理会在无人发消息的情况下维持并运行自己的会话，使用该代理的工具。开启前请先设置下面的数值——它们会随代理一起保存。',
+      activeCooldown: '步骤间冷却（毫秒）',
+      activeCooldownHint: '一步结束后等待多久再开始下一步。0 = 不等待。',
+      activeMaxSteps: '每次主动会话的步数',
+      activeMaxStepsHint: '主动会话在达到该步数后归档，代理随后保持停止，直到此开关先关闭再重新打开。0 = 无限制。',
+      activeDailyStepBudget: '每日步数',
+      activeDailyStepBudgetHint: '该代理每个 UTC 日可执行的步数。0 = 无限制。',
+      activeMaxCompletionTokens: '每步最大补全令牌数',
+      activeMaxCompletionTokensHint: '每次模型调用，含推理。0 = 提供商默认值。',
+      activeModel: '主动会话的型号覆盖',
+      activeModelHint: '留空使用该代理的型号。否则填“provider/model_id”，或该代理提供商下的型号 ID。',
+      activeMission: '使命',
+      activeMissionHint: '主动会话收到的唯一一条消息。留空使用内核默认使命。',
+      activeWarningTitle: '开启主动模式？',
+      activeWarningBody: '该代理将启动自己的会话并持续执行步骤——每一步都是其完整链条的一次运行——直到关闭此开关、达到步数上限或当日步数用尽。',
+      activeWarningAdvice: '它将使用该代理的工具自主行动。冷却为 0 时步骤会连续执行。',
+      activeWarningConfirm: '开启',
       create: '创建',
       save: '保存',
       cancel: '取消'
@@ -90,6 +110,7 @@ export const agents = {
     deleteSuccess: '代理“{id}”已删除。',
     errors: {
       loadFailed: '加载代理失败',
-      providerModelRequired: '提供商和型号是必需的。'
+      providerModelRequired: '提供商和型号是必需的。',
+      activeLimits: '请输入 0 或更大的整数（0 = 无限制）。'
     }
   } as const;

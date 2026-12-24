@@ -27,6 +27,7 @@
 #include "animus_kernel/EmbeddingService.h"
 #include "animus_kernel/memory/EmbeddingSweep.h"
 #include "animus_kernel/NodeManager.h"
+#include "animus_kernel/CortexManager.h"
 #include "animus_kernel/MemorySearch.h"
 #include "animus_kernel/MemoryStore.h"
 #include "animus_kernel/OntologyStore.h"
@@ -64,6 +65,7 @@
 #include <filesystem>
 #include <fstream>
 #include "animus_kernel/tools/NodeTool.h"
+#include "animus_kernel/tools/CortexTool.h"
 #include "animus_kernel/tools/ShellExecTool.h"
 #include "animus_kernel/tools/WebFetchTool.h"
 #include "animus_kernel/tools/StoredLinksTool.h"
@@ -97,6 +99,7 @@
 #include "animus_kernel/SessionTagsStore.h"
 #include "animus_kernel/PromptLogStore.h"
 #include "animus_kernel/ContextProviderRegistry.h"
+#include "animus_kernel/ActiveRuntime.h"
 #include "animus_kernel/context/IdentityProvider.h"
 #include "animus_kernel/context/SessionNotesProvider.h"
 #include "animus_kernel/context/ChannelContextProvider.h"
@@ -116,6 +119,7 @@
 #include "animus_kernel/tools/AttachmentTool.h"
 #include "animus_kernel/SopStore.h"
 #include "animus_kernel/tools/SopTool.h"
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -127,6 +131,49 @@ std::string ExtractPlatformType(const std::string& platformId) {
 }
 
 } // anonymous namespace
+
+// ---------------------------------------------------------------------------
+// #295 active mode
+// ---------------------------------------------------------------------------
+
+// What the active runtime reads about providers, resolved exactly as a
+// channel dispatch resolves them (ExecuteChannelDispatch): the admin
+// server's provider state for the registry key and the default model, and
+// the kernel's own context-window resolution for the agent. One resolver:
+// the loop has no second copy to drift.
+class AgentKernel::ActiveSource final : public ActiveProviderSource {
+public:
+    explicit ActiveSource(const AgentKernel& kernel) : m_kernel(kernel) {}
+
+    std::string DefaultProviderId() const override {
+        return m_kernel.m_adminServer ? m_kernel.m_adminServer->GetDefaultProviderId()
+                                      : std::string();
+    }
+
+    ActiveProviderInfo Provider(const std::string& providerId) const override {
+        ActiveProviderInfo info;
+        if (m_kernel.m_adminServer) {
+            const auto state = m_kernel.m_adminServer->GetProvider(providerId);
+            if (state) {
+                info.registryKey = state->providerType.empty() ? state->providerId
+                                                               : state->providerType;
+                info.defaultModel = state->defaultModel;
+            }
+        }
+        if (info.registryKey.empty()) info.registryKey = providerId;
+        return info;
+    }
+
+    std::uint32_t ContextWindow(const std::string& agentId, const std::string& providerId,
+                                const std::string& model) const override {
+        // A window is a token count in the thousands; it fits.
+        return static_cast<std::uint32_t>(
+            m_kernel.ResolveContextWindow(agentId, providerId, model));
+    }
+
+private:
+    const AgentKernel& m_kernel;
+};
 
 AgentKernel::AgentKernel()
     : m_moduleManager(nullptr)
@@ -155,6 +202,11 @@ AgentKernel::AgentKernel()
 AgentKernel::~AgentKernel() {
     Stop();
 
+    // #295: the loop is freed before the chain runner and session store its
+    // workers used. Stop() above has already ended every worker.
+    m_activeRuntime.reset();
+    m_activeSource.reset();
+
     delete m_channelManager; m_channelManager = nullptr;
     if (m_messageQueue) { m_messageQueue->Shutdown(); m_messageQueue.reset(); }
     // #224: drop the layer-change hook before the pipeline it targets dies.
@@ -170,6 +222,7 @@ AgentKernel::~AgentKernel() {
     delete m_ontologyStore; m_ontologyStore = nullptr;
     delete m_embeddingService; m_embeddingService = nullptr;
     delete m_nodeManager; m_nodeManager = nullptr;
+    delete m_cortexManager; m_cortexManager = nullptr;
     delete m_providerRegistry;
     m_providerRegistry = nullptr;
     delete m_adminServer;
@@ -377,6 +430,9 @@ bool AgentKernel::Start(const KernelConfig& config, std::string* error) {
         m_nodeManager = new NodeManager(m_dataStore);
         m_chainRunner->SetNodeManager(m_nodeManager);
 
+        // --- Cortex registry (#394 kernel seam) ---
+        m_cortexManager = new CortexManager();
+
         // --- Agent store (SQLite-backed, after MemoryStore so observations table exists) ---
         m_agentStore = new AgentStore(m_dataStore);
 
@@ -392,6 +448,7 @@ bool AgentKernel::Start(const KernelConfig& config, std::string* error) {
         m_adminServer->SetDataDir(m_config.dataDir);
         m_adminServer->SetDataStore(m_dataStore);
         m_adminServer->SetNodeManager(m_nodeManager);
+        m_adminServer->SetCortexManager(m_cortexManager);
         m_adminServer->SetSearchConfig(&m_config.search);
         m_adminServer->SetHttpClient(&m_httpClient);
 
@@ -723,6 +780,9 @@ bool AgentKernel::Start(const KernelConfig& config, std::string* error) {
 
         // --- Node discovery tool ---
         m_tools.Register(std::make_unique<NodeTool>(m_nodeManager));
+
+        // --- Cortex device query tool (#394) ---
+        m_tools.Register(std::make_unique<CortexTool>(m_cortexManager, m_nodeManager));
 
         // --- Gallivanting Store + Tool (threads + sessions) ---
         m_gallivantingStore = new GallivantingStore(m_dataStore);
@@ -1682,7 +1742,26 @@ bool AgentKernel::Start(const KernelConfig& config, std::string* error) {
                 }
             }
 
-            if ((interval > 0 || aggregationWindowMs > 0) && m_messageQueue) {
+            // #337-notify: adapters can flag an arrival as time-critical
+            // (call-started notices). Queueing lanes — aggregation windows
+            // and response cooldowns — exist to batch conversation turns;
+            // a call notice that sits behind them defeats its purpose (the
+            // call may be over before the agent learns it started), so the
+            // flag routes the arrival straight to the session.
+            bool bypassQueue = false;
+            {
+                Json::Value meta;
+                Json::CharReaderBuilder rb;
+                std::istringstream ms(metadata);
+                std::string metaErr;
+                if (Json::parseFromStream(rb, ms, &meta, &metaErr)
+                    && meta.isObject()) {
+                    bypassQueue = meta.get("bypass_queue", false).asBool();
+                }
+            }
+
+            if ((interval > 0 || aggregationWindowMs > 0) && m_messageQueue
+                && !bypassQueue) {
                 // Sender label for queued aggregates (#150/#173): the shared
                 // parse seam (top-level author_handle/author, then
                 // origin.user). Empty metadata → empty label → bare
@@ -1832,6 +1911,21 @@ bool AgentKernel::Start(const KernelConfig& config, std::string* error) {
 
     m_running = true;
 
+    // #295 active mode: one worker per agent whose active switch is on. The
+    // runtime reads the agent store itself, so every path that flips the
+    // switch — the admin API, archive import, the agent's own self-edit —
+    // is picked up on its next tick, and a session an earlier run left live
+    // is resumed rather than duplicated.
+    if (m_chainRunner && m_sessionManager) {
+        m_activeSource = std::make_unique<ActiveSource>(*this);
+        m_activeRuntime = std::make_unique<ActiveRuntime>(
+            *m_chainRunner, *m_sessionManager, m_agentStore, m_providerThrottle,
+            m_compactionService);
+        m_activeRuntime->SetProviderSource(m_activeSource.get());
+        m_activeRuntime->SetIdentity(m_config.agent.identity);
+        m_activeRuntime->Start();
+    }
+
     // Compute pending embeddings after all stores are initialized
     if (m_embeddingService && m_embeddingService->IsAvailable()) {
         m_jobs.Enqueue([this]() {
@@ -1862,7 +1956,7 @@ void AgentKernel::ReportChannelSendFailure(const ChannelReplyTarget& target,
 
     std::string peer = target.peer_id.empty() ? target.post_id : target.peer_id;
     std::string brief = error;
-    if (brief.size() > 200) brief = brief.substr(0, 197) + "...";
+    if (brief.size() > 200) brief = Utf8Text::Prefix(brief, 197) + "...";
     const std::string bullet = "[delivery-failed] " + target.channel_type
         + " reply to " + target.channel_name + "/" + peer
         + " was NOT delivered: " + brief
@@ -2207,6 +2301,15 @@ void AgentKernel::ExecuteChannelDispatch(
     }
 
     std::string dispatchAuthor;  // #133: author handle for this trigger, survives the guard block
+    // #328: delivery resolution — non-webchat channels are tool-submission
+    // by default (the chain's text body never auto-returns; replies ride
+    // explicit channel tool calls). delivery_mode:"auto" per-channel pins
+    // the legacy behavior during seat migration; adapter metadata overrides
+    // both. Resolved once here: stamped on the arrival (the context card
+    // renders the reply contract) and used for the assistant callback.
+    const bool autoDeliver = m_channelManager
+        && m_channelManager->ResolveAutoDelivery(replyTarget.channel_name,
+                                                 metadata);
     // Record the trusted arrival (#14) BEFORE the chain runs — single write
     // point covering both direct dispatch and queue-flush (both funnel here).
     // The provider (#15) renders pending arrivals as the channel-context card.
@@ -2217,8 +2320,7 @@ void AgentKernel::ExecuteChannelDispatch(
         arrival.channel_type = replyTarget.channel_type;
         arrival.channel_name = replyTarget.channel_name;
         arrival.platform_id = replyTarget.channel_type + ":" + replyTarget.channel_name;
-        arrival.delivery = (replyTarget.type == ChannelManager::ReplyTarget::Chat)
-                               ? "auto" : "tool";
+        arrival.delivery = autoDeliver ? "auto" : "tool";
         arrival.peer_id = replyTarget.peer_id;
         arrival.post_id = replyTarget.post_id;
         arrival.group_id = replyTarget.group_id;
@@ -2248,38 +2350,26 @@ void AgentKernel::ExecuteChannelDispatch(
         m_channelContextStore->Prune(arrival.session_key, arrival.agent_id);
     }
 
-    // Auto-delivery decision: Chat targets default to auto, but adapters may
-    // declare "tool" delivery in dispatch metadata (see arrival override above).
-    bool autoDeliver = (replyTarget.type == ChannelManager::ReplyTarget::Chat);
-    {
-        Json::Value meta;
-        Json::CharReaderBuilder rb;
-        std::unique_ptr<Json::CharReader> reader(rb.newCharReader());
-        std::string errs;
-        if (reader->parse(metadata.data(), metadata.data() + metadata.size(),
-                          &meta, &errs)
-            && meta.isObject()
-            && meta.get("delivery", "").asString() == "tool") {
-            autoDeliver = false;
-        }
-    }
-
     m_jobs.EnqueueInLane(
         ::animus::jobs::JobLane::Cognition,
         [this, session, sessionKey, message, identity, registryKey, providerId, model, contextWindow, replyTarget, interval, metadata, autoDeliver, dispatchAuthor]() {
-            // Per-message callback: send each assistant message to the channel
-            // immediately rather than only the final response.
-            // Only for Chat (DM) targets — Wall (post reply/mention) targets
-            // require the agent to reply explicitly via the channels tool with
-            // post_id/root_id; auto-posting the final text caused duplicate
-            // and low-quality replies (agent narration leaking to the feed).
-            // Adapters may opt out of auto-delivery entirely (delivery:"tool").
+            // #328: tool-submission is the channel default — the chain's
+            // text body never auto-returns to the channel; replies ride
+            // explicit channel tool calls (reply/send_message actions; the
+            // context card renders the contract via arrival.delivery).
+            // Legacy per-assistant-message delivery remains available via
+            // per-channel delivery_mode:"auto" or adapter metadata.
             ChainAssistantMessageCallback assistantCb;
             if (autoDeliver) {
                 assistantCb = [this, replyTarget](const std::string& text) {
                     SendAutoReply(replyTarget, text);
                 };
             }
+
+            // #328 fail-loud probe: kernel-global send epoch (any channel
+            // send advances it — auto callback or explicit tool call alike).
+            const std::uint64_t sendEpochBefore =
+                m_channelManager ? m_channelManager->SendEpoch() : 0;
 
             auto sessionAccess = SessionAccess(session, SessionAccessMode::ReadWrite);
             auto result = m_chainRunner->ExecuteOnSession(
@@ -2321,6 +2411,17 @@ void AgentKernel::ExecuteChannelDispatch(
             // already sent each message during the chain.
             // result.response holds the last message text, but it was already
             // delivered via the callback.
+            // #328 fail-loud: a tool-delivery chain that never sent anything
+            // is a visible no-reply — the model narrated text bodies that
+            // stayed session-only. Kernel-global epoch: a concurrent send on
+            // another session suppresses the warning (conservative by design).
+            if (result.success && !autoDeliver && m_channelManager
+                    && m_channelManager->SendEpoch() == sendEpochBefore) {
+                ALOG_WARNING("channels:dispatch", "tool-delivery chain ended "
+                          "with no channel send — reply never left the seat "
+                          << "(sessionKey=" << sessionKey
+                          << ", channel=" << replyTarget.channel_name << ")");
+            }
 
             // Chain saw the pending arrivals — mark them consumed (#14).
             if (m_channelContextStore) {
@@ -2588,6 +2689,14 @@ void AgentKernel::Stop() {
         return;
     }
 
+    // #295: the loop first. Its stop signal ends a running chain at its next
+    // step boundary while every service a tool of that chain may still call
+    // is up; a worker whose agent was switched off just before finishes its
+    // chain and archives here.
+    if (m_activeRuntime) {
+        m_activeRuntime->Stop();
+    }
+
     if (m_adminServer) {
         m_adminServer->Stop();
     }
@@ -2811,7 +2920,7 @@ void AgentKernel::ComputePendingReportEmbeddings() {
                                     report.forward_look;
             // Truncate to embedding model's sweet spot
             if (embedText.size() > 700) {
-                embedText = embedText.substr(0, 700);
+                embedText = Utf8Text::Prefix(embedText, 700);
             }
             if (embedText.empty()) continue;
 

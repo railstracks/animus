@@ -554,6 +554,30 @@ bool AgentManager::ParseStringField(
     return true;
 }
 
+// #295: the active model override is "provider/model_id" or a bare model id on
+// the agent's default provider — the same split-at-first-slash rule the
+// vision-model overrides use (CloudVlmEngine, ImageTool).
+bool AgentManager::ValidateActiveModelOverride(const Agent& agent, std::string* error) const {
+    const std::string& spec = agent.active.model;
+    if (spec.empty()) return true;
+    const std::size_t slash = spec.find('/');
+    if (slash == std::string::npos) return true;  // bare model id on the default provider
+    if (slash == 0 || slash + 1 == spec.size()) {
+        if (error) *error = "active.model must be 'provider/model_id' or a bare model id";
+        return false;
+    }
+    if (!m_providerManager) {
+        if (error) *error = "agent subsystem not initialized";
+        return false;
+    }
+    const std::string provider = spec.substr(0, slash);
+    if (!m_providerManager->HasProvider(provider)) {
+        if (error) *error = "active.model: unknown provider: " + provider;
+        return false;
+    }
+    return true;
+}
+
 bool AgentManager::ApplyAgentEntityPatch(
     const Json::Value& patch,
     Agent* agent,
@@ -637,6 +661,37 @@ bool AgentManager::ApplyAgentEntityPatch(
             return false;
         }
         agent->pad_context = patch["pad_context"].asBool();
+    }
+
+    // #295 active mode — one nested object on the agent entity. Validation is
+    // sanity only (types, non-negative): the governor defaults are the pilot's
+    // bounds and widening them is a deliberate config act, so nothing is
+    // clamped here. The switch is never gated on the other fields, so
+    // enabled=false always lands — a stale model override must not be able to
+    // block the kill switch.
+    if (patch.isMember("active")) {
+        const Json::Value& active = patch["active"];
+        if (!active.isObject()) {
+            if (error) *error = "active must be an object";
+            return false;
+        }
+        if (active.isMember("enabled")) {
+            if (!active["enabled"].isBool()) {
+                if (error) *error = "active.enabled must be a boolean";
+                return false;
+            }
+            agent->active.enabled = active["enabled"].asBool();
+        }
+        // "provider/model_id", or a bare model id on the agent's default
+        // provider. Checked only when this patch sets it.
+        if (!ParseStringField(active, "model", &agent->active.model, error)) return false;
+        if (active.isMember("model") && !ValidateActiveModelOverride(*agent, error)) return false;
+        if (!ParseUInt32Field(active, "cooldown_ms", &agent->active.cooldownMs, error)) return false;
+        if (!ParseStringField(active, "mission_text", &agent->active.missionText, error)) return false;
+        if (!ParseUInt32Field(active, "max_steps", &agent->active.maxSteps, error)) return false;
+        if (!ParseUInt32Field(active, "daily_step_budget", &agent->active.dailyStepBudget, error)) return false;
+        if (!ParseUInt32Field(active, "max_completion_tokens",
+                              &agent->active.maxCompletionTokens, error)) return false;
     }
 
     if (patch.isMember("budget")) {

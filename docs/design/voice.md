@@ -57,20 +57,28 @@ channel adapters          cortex                     agent thread
 
 - **Small and frequent.** Utterances are emitted sentence-chunked, never one
   big blob. Chunking is what makes barge-in cheap: when new speech arrives, the
-  next chain step cancels the remaining playback queue and emits a revised
-  utterance instead.
+  phrase in progress plays to its end, and the next chain step sees the new
+  speech before it says anything more.
 - **Enforced per-yield limit (decided 2026-11-06):** say() carries a maximum
   phrase length per call. The constraint is deliberate: it fits TTS, and it is
   what lets an interjection arrive *mid-response* and change what gets said
   next.
-- **Cancel and priority semantics from day one.** `say()` enqueues;
-  `audio.cancel()` drops the queue. These are actuator-class commands on the
-  audio_output device.
-- **Turn-contract inversion.** With emission via tool call, turn completion no
-  longer implies utterance completion: a turn may end with prose unplayed or
-  playback outliving the chain. Two consequences the kernel must own:
-  1. "Agent finished" means the *chain* finished; playback state is separate
-     and observable.
+- **No playback queue, so no cancel (owner ruling 2026-12-09,
+  [animus #338](https://github.com/railstracks/animus/issues/338#issuecomment-7534908102)).**
+  `say()` blocks until the phrase has been spoken and enqueues nothing, so
+  there is no queue for an `audio.cancel()` to drop, and the verb does not
+  exist. A phrase once started is emitted in full: cut one mid-play and the
+  transcript claims a sentence the room never heard in full, with no way to
+  say where it stopped. Speech that lands during the phrase is held and
+  delivered right after it, so the seat is not deaf — but nothing is acted on
+  until the phrase ends. The blind window is one phrase, which is why the cap
+  below matters.
+- **Speech is in the transcript or it did not happen.** Because `say()` blocks,
+  a finished turn means every phrase it spoke was emitted in full, and nothing
+  plays on after the chain. Two consequences the kernel must own:
+  1. A `say()` that stops early — the call ended, or the audio track refused a
+     frame — returns an error naming how far it got, and is never recorded as
+     spoken.
   2. The transcript must reconstruct `say()` payloads as assistant speech —
      context coherence collapses if the model's own past utterances are opaque
      tool calls. Reconstruction at history-render time, not duplicate storage.
@@ -81,7 +89,8 @@ channel adapters          cortex                     agent thread
 user speaks ──► VAD → utterance event → STT ──► interjection (mid-chain)
                                                     │
 agent chain, next step: sees new speech ◄────────────┘
-  ├─ decides: supersede  → audio.cancel() → revised say()
+  (a phrase in progress has played to its end; nothing is queued)
+  ├─ decides: answer it  → the next say() speaks to the new speech
   └─ decides: continue   → finish, fold input into reply
 ```
 
@@ -142,6 +151,9 @@ Nextcloud in the stub. The kernel dependency is the interjection audit ticket.
   meaningfully arrive mid-response with developing context. Streaming TTS is
   rejected.
 - **say() surface:** cortex tool surface (decided).
+- **No playback queue (owner ruling 2026-12-09).** `say()` blocks until the
+  phrase has been spoken; `audio.cancel()` is dropped. Interruption
+  granularity is one phrase.
 
 ## Open questions (remaining)
 

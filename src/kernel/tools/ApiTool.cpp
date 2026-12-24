@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <set>
 #include <sstream>
+#include "animus_kernel/Utf8Text.h"
 
 namespace animus::kernel {
 
@@ -380,7 +381,7 @@ std::string ApiTool::HandleInvocation(const std::vector<std::string>& tokens,
         std::istringstream iss(argsText);
         if (!Json::parseFromStream(b, iss, &args, &err)) {
             return "arguments must be a JSON object after the command name (got: '" +
-                   argsText.substr(0, 80) + "')";
+                   Utf8Text::Prefix(argsText, 80) + "')";
         }
     }
 

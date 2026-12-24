@@ -32,6 +32,7 @@ export const agents = {
         identity: 'Identität',
         model: 'Modell',
         reasoning: 'Begründung',
+        active: 'Aktiver Modus',
         budget: 'Budget',
         tools: 'Werkzeuge'
       },
@@ -81,6 +82,25 @@ export const agents = {
       enableAll: 'Alle aktivieren',
       clearAll: 'Alles löschen',
       noToolsLoaded: 'Keine Werkzeuge geladen. Starten Sie den Kernel, um Tools zu registrieren.',
+      activeEnabled: 'Aktiver Modus',
+      activeEnabledHint: 'Die eigene Schritt-Schleife des Agenten: ein Schritt, warten, der nächste. Er erhält keine Nachrichten.',
+      activeIntro: 'Eingeschaltet hält der Agent eine eigene Sitzung und führt sie aus, ohne dass ihn jemand anschreibt, mit den Werkzeugen dieses Agenten. Zahlen unten vor dem Einschalten einstellen — sie werden mit dem Agenten gespeichert.',
+      activeCooldown: 'Abklingzeit zwischen Schritten (ms)',
+      activeCooldownHint: 'Wie lange nach dem Ende eines Schritts gewartet wird, bevor der nächste beginnt. 0 = keine Wartezeit.',
+      activeMaxSteps: 'Schritte pro aktiver Sitzung',
+      activeMaxStepsHint: 'Die aktive Sitzung wird nach dieser Anzahl Schritten archiviert, und der Agent bleibt gestoppt, bis dieser Schalter aus- und wieder eingeschaltet wird. 0 = kein Limit.',
+      activeDailyStepBudget: 'Schritte pro Tag',
+      activeDailyStepBudgetHint: 'Schritte, die dieser Agent pro UTC-Tag ausführen darf. 0 = kein Limit.',
+      activeMaxCompletionTokens: 'Max. Completion-Tokens pro Schritt',
+      activeMaxCompletionTokensHint: 'Pro Modellaufruf, Reasoning eingeschlossen. 0 = Anbieter-Standard.',
+      activeModel: 'Modell-Override für die aktive Sitzung',
+      activeModelHint: 'Leer lassen für das Modell dieses Agenten. Sonst „provider/model_id“ oder eine Modell-ID beim Anbieter dieses Agenten.',
+      activeMission: 'Mission',
+      activeMissionHint: 'Die eine Nachricht, die die aktive Sitzung erhält. Leer lassen für die Kernel-Standardmission.',
+      activeWarningTitle: 'Aktiven Modus einschalten?',
+      activeWarningBody: 'Dieser Agent startet eine eigene Sitzung und führt Schritte weiter aus — jeder ein vollständiger Durchlauf seiner Kette — bis ausgeschaltet wird, das Schritt-Limit erreicht ist oder die Tagesschritte aufgebraucht sind.',
+      activeWarningAdvice: 'Er handelt mit den Werkzeugen dieses Agenten aus eigenem Antrieb. Eine Abklingzeit von 0 führt Schritte direkt hintereinander aus.',
+      activeWarningConfirm: 'Einschalten',
       create: 'Erstellen',
       save: 'Speichern',
       cancel: 'Abbrechen'
@@ -90,6 +110,7 @@ export const agents = {
     deleteSuccess: 'Agent „{id}“ gelöscht.',
     errors: {
       loadFailed: 'Agenten konnten nicht geladen werden',
-      providerModelRequired: 'Anbieter und Modell sind erforderlich.'
+      providerModelRequired: 'Anbieter und Modell sind erforderlich.',
+      activeLimits: 'Eine ganze Zahl ab 0 eingeben (0 = kein Limit).'
     }
   } as const;

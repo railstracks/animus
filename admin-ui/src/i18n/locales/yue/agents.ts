@@ -32,6 +32,7 @@ export const agents = {
         identity: '身分',
         model: '模型',
         reasoning: '推理',
+        active: "主動模式",
         budget: '預算',
         tools: '工具'
       },
@@ -81,6 +82,25 @@ export const agents = {
       enableAll: '全部啟用',
       clearAll: '全部清除',
       noToolsLoaded: '未載入工具。啟動核心來註冊工具。',
+      activeEnabled: "主動模式",
+      activeEnabledHint: "代理自己嘅步驟循環：執行一步、等一下、再執行下一步。佢唔會接收訊息。",
+      activeIntro: "開咗之後，代理會喺冇人傳訊息嘅情況下維持並運行自己嘅會話，用呢個代理嘅工具。開之前請先設好下面嘅數值——佢哋會同代理一齊儲存。",
+      activeCooldown: "步驟之間嘅冷卻（毫秒）",
+      activeCooldownHint: "一步結束後等幾耐先開始下一步。0 = 唔使等。",
+      activeMaxSteps: "每次主動會話嘅步數",
+      activeMaxStepsHint: "主動會話達到呢個步數之後就會封存，代理之後保持停用，直到呢個開關先閂返再開返。0 = 無限制。",
+      activeDailyStepBudget: "每日步數",
+      activeDailyStepBudgetHint: "呢個代理每個 UTC 日可以執行嘅步數。0 = 無限制。",
+      activeMaxCompletionTokens: "每步最大補全 token 數",
+      activeMaxCompletionTokensHint: "每次模型呼叫，包括推理。0 = 供應商預設值。",
+      activeModel: "主動會話嘅型號覆寫",
+      activeModelHint: "留空用呢個代理嘅型號。否則填「provider/model_id」，或者呢個代理供應商下面嘅型號 ID。",
+      activeMission: "使命",
+      activeMissionHint: "主動會話收到嘅唯一一條訊息。留空用內核預設使命。",
+      activeWarningTitle: "開啟主動模式？",
+      activeWarningBody: "呢個代理會開始自己嘅會話，並且不斷執行步驟——每一步都係佢成條鏈嘅一次完整運行——直到你閂咗呢個開關、達到步數上限、或者當日步數用完。",
+      activeWarningAdvice: "佢會用呢個代理嘅工具自主行事。冷卻係 0 嘅時候步驟會連續執行。",
+      activeWarningConfirm: "開啟",
       create: '創造',
       save: '節省',
       cancel: '取消'
@@ -90,6 +110,7 @@ export const agents = {
     deleteSuccess: '代理程式“{id}”已刪除。',
     errors: {
       loadFailed: '載入代理失敗',
-      providerModelRequired: '提供者和型號是必需的。'
+      providerModelRequired: '提供者和型號是必需的。',
+      activeLimits: "請輸入 0 或者更大嘅整數（0 = 無限制）。",
     }
   } as const;

@@ -1,5 +1,7 @@
 #include "animus_kernel/Log.h"
 #include <unordered_map>
+#include <algorithm>
+#include <vector>
 #include "animus_kernel/ChannelAdapters.h"
 #include "animus_kernel/ChannelContext.h"
 #include "animus_kernel/ChannelHelpers.h"
@@ -15,6 +17,7 @@
 #include "animus_kernel/social/TelegramBotApi.h"
 #include "animus_kernel/whatsapp/WABinary.h"
 
+#include <cctype>
 #include <drogon/WebSocketClient.h>
 #include <drogon/HttpRequest.h>
 #include <trantor/net/EventLoop.h>
@@ -26,6 +29,35 @@ using namespace channel_detail;
 // ============================================================================
 // EmailAdapter — full implementation
 // ============================================================================
+//
+// Poll-fallback replay guard (2026-12-04: one degraded hour replayed the
+// inbox into 73 junk sessions). The inbox LISTING is a full replay surface,
+// so the poll path must never dispatch from it on the strength of an
+// in-memory set. The channel keeps a persisted CURSOR — its newest
+// accounted message, as the exact pair (created_at, message_id) — and both
+// transports move it forward and save it BEFORE every dispatch. Nothing at
+// or below the cursor is ever dispatched by a poll pass again, in this
+// process or after a restart.
+//
+//   first start    -> with no stored cursor, the adapter ENROLLS before any
+//                     transport runs: it reads the listing once and places
+//                     the cursor at the newest message there. So "no
+//                     cursor" means "skip what exists", never "process
+//                     everything", and mail that arrives afterwards is
+//                     newer than the cursor.
+//   catch-up       -> everything strictly newer than the cursor, oldest
+//                     first, with no cap. A pass whose walk is incomplete,
+//                     or whose cursor cannot be saved, stops there and
+//                     says how much had gone out before it.
+//   bodies         -> the listing is a summary (no text, no html — only a
+//                     preview), so the poll path reads each message in full
+//                     BEFORE it records the position: a message is only
+//                     marked accounted once its body is at hand. One that
+//                     cannot be read in full still goes out, as its listing
+//                     summary with a note saying the body is missing.
+//   websocket      -> not gated by the cursor (live events can arrive out
+//                     of stamp order); it advances it, and it honours the
+//                     shared message-id dedup set.
 
 void EmailAdapter::RunLoop() {
     auto* rt = m_runtime.get();
@@ -47,6 +79,19 @@ void EmailAdapter::RunLoop() {
                      "re-enable the channel)");
         rt->ws_connected = false;
         return;
+    }
+
+    // First start with no stored cursor: place it NOW, before the websocket
+    // exists, at the newest message the inbox already holds. Everything that
+    // arrives from here on is newer than the cursor, so the poll path
+    // reaches it whenever the websocket misses it.
+    std::string enrollDetail;
+    const EnrollResult enrolled = EnrollCursor(enrollDetail);
+    if (enrolled != EnrollResult::Enrolled && enrolled != EnrollResult::AlreadyEnrolled) {
+        ALOG_WARNING("email", "[" << rt->channel_name << "] poll cursor could not be placed "
+                  "at start (" << enrollDetail << ") — the first poll pass retries; that "
+                  "pass skips whatever is in the inbox when it succeeds, so mail the "
+                  "websocket misses before then is lost to the poll path");
     }
 
     ConnectionSupervisor::Config cfg;
@@ -98,20 +143,75 @@ void EmailAdapter::RunLoop() {
         if (eventType == "message.received" || eventType == "message.received.spam" ||
             eventType == "message.received.blocked" || eventType == "message.received.unauthenticated") {
             std::string eventId = GetString(root, "event_id");
-            if (!eventId.empty() && !rt->RememberEventStr(eventId)) return;
-
             Json::Value msgObj = root["message"];
-            // Cross-transport dedup (#60): the poll fallback keys on
-            // message_id. Remember it in the shared set so a message the
-            // WS processed is never re-processed by a poll pass (the
-            // poller re-reads the inbox list every pass), and vice versa.
             std::string wsMsgId = GetString(msgObj, "message_id");
-            if (!wsMsgId.empty()) rt->RememberEventStr(wsMsgId);
 
-            if (eventType == "message.received") {
-                rt->last_ws_event = std::chrono::steady_clock::now();
-                ProcessMessage(msgObj);
+            // The spam / blocked / unauthenticated variants are seen and
+            // withheld, as before: the event id is remembered; the message
+            // is neither dispatched nor positioned.
+            if (eventType != "message.received") {
+                std::lock_guard<std::mutex> lock(m_cursorMutex);
+                if (!eventId.empty()) rt->RememberEventStr(eventId);
+                return;
             }
+
+            // Cross-transport dedup (#60), with the result now honoured for
+            // the message id too: a message id already in this set was
+            // dispatched — by this websocket, or by a poll pass while this
+            // websocket was down — and is not dispatched again when the
+            // server replays its event on reconnect (a replay can carry a
+            // fresh event id, so the event id alone cannot catch it).
+            //
+            // Then move the cursor past this message BEFORE dispatching it,
+            // so a poll pass that takes over — in this process or after a
+            // restart — starts strictly after it. The websocket itself is
+            // NOT gated by the cursor: it only ever sees live events, and
+            // those can arrive out of stamp order.
+            EmailMessageKey key;
+            bool allowed = true;
+            bool persisted = true;
+            bool positioned = true;
+            {
+                std::lock_guard<std::mutex> lock(m_cursorMutex);
+                if (!eventId.empty() && !rt->RememberEventStr(eventId)) {
+                    allowed = false;
+                } else if (!wsMsgId.empty() && !rt->RememberEventStr(wsMsgId)) {
+                    allowed = false;
+                } else if (m_cursor.enrolled) {
+                    positioned = EmailKeyFromMessage(msgObj, key);
+                    if (positioned) {
+                        persisted = PlaceCursorLocked(key, false) != CursorSave::Failed;
+                    }
+                }
+            }
+            if (!allowed) {
+                ALOG_DEBUG("email", "[" << rt->channel_name << "] WS message " << wsMsgId
+                          << " was already dispatched — not dispatched again");
+                return;
+            }
+            if (!positioned) {
+                // Dispatched on the dedup set alone. Nothing can mark this
+                // message accounted, so a poll pass after a restart may
+                // dispatch it once more. Loud on purpose.
+                ALOG_WARNING("email", "[" << rt->channel_name << "] WS message " << wsMsgId
+                          << " carries no usable created_at/message_id — dispatching it, "
+                             "but its position is NOT recorded: after a restart the poll "
+                             "path may dispatch it once more");
+            }
+            if (!persisted) {
+                // A live event is not redelivered, so the message goes out
+                // on the strength of the in-process dedup set alone. The
+                // saved cursor stays where it was (the move was rolled
+                // back), so after a restart this message is newer than it.
+                // Loud on purpose: while this repeats, the cursor is not
+                // durable.
+                ALOG_WARNING("email", "[" << rt->channel_name << "] poll cursor could not be "
+                          "saved (config store rejected the write) — dispatching websocket "
+                          << "message " << wsMsgId << " regardless; its position is NOT "
+                             "recorded, so after a restart it may be dispatched once more");
+            }
+            rt->last_ws_event = std::chrono::steady_clock::now();
+            ProcessMessage(msgObj);
         }
     };
 
@@ -202,6 +302,187 @@ bool EmailAdapter::IsConnected() const {
     return PollerAdapterBase::IsConnected();
 }
 
+void EmailAdapter::OnInit(const ChannelState& state) {
+    // Scope "" and the channel.<name>. prefix on purpose: that is where
+    // every channel row lives (ChannelManager keeps type, enabled and
+    // config there) and the scope ChannelManager::DeleteChannel sweeps — so
+    // a deleted-and-recreated channel starts without a cursor and re-enrolls
+    // instead of inheriting a stale position.
+    m_cursorKey = "channel." + state.name + ".polling.cursor";
+    m_cursor = EmailCursor{};
+    if (!m_ctx.configStore) return;   // no store: the cursor lives in memory only
+    // The row, not the cache: a save the store refused stays cached as a
+    // position that never reached disk, and restoring that would skip mail
+    // the refusal held back.
+    const std::string stored = m_ctx.configStore->ReadPersisted("", m_cursorKey);
+    if (stored.empty()) return;       // first start: RunLoop enrolls
+    EmailCursor decoded;
+    if (DecodeEmailCursor(stored, decoded)) {
+        m_cursor = decoded;
+        ALOG_INFO("email", "[" << state.name << "] poll cursor restored at "
+                  << (decoded.key.messageId.empty()
+                          ? std::string("an empty inbox")
+                          : decoded.key.createdAt + " (" + decoded.key.messageId + ")"));
+        return;
+    }
+    // Never read a position out of a row that does not decode. Left absent,
+    // the cursor re-enrolls at the newest message — the direction that can
+    // only skip, never replay.
+    ALOG_WARNING("email", "[" << state.name << "] stored poll cursor is unreadable — "
+              "re-enrolling at the newest message; nothing already in the inbox "
+              "will be dispatched");
+}
+
+/// Move the cursor to `key` and save it. REQUIRES m_cursorMutex held.
+///
+/// `enroll` places an absent cursor (the key is adopted as-is). Otherwise
+/// the cursor only ever moves forward: a key at or below it is NotNewer and
+/// nothing changes. A save the store does not confirm is rolled back in
+/// memory too, so the caller stays on the last position that is on disk.
+EmailAdapter::CursorSave EmailAdapter::PlaceCursorLocked(const EmailMessageKey& key,
+                                                         bool enroll) {
+    if (!enroll && !EmailCursorAllows(m_cursor, key)) return CursorSave::NotNewer;
+    const EmailCursor before = m_cursor;
+    m_cursor.enrolled = true;
+    m_cursor.key = key;
+    // Without a store (or before OnInit named the row) the position is
+    // in-memory only: not a failure, and not durable either.
+    if (!m_ctx.configStore || m_cursorKey.empty()) return CursorSave::NoStore;
+    const std::string encoded = EncodeEmailCursor(m_cursor);
+    m_ctx.configStore->Set("", m_cursorKey, encoded);
+    if (m_ctx.configStore->ReadPersisted("", m_cursorKey) == encoded) return CursorSave::Saved;
+    m_cursor = before;
+    return CursorSave::Failed;
+}
+
+/// The inbox's own address (bare), for the poll path's self-send guard.
+/// Empty when it could not be read.
+///
+/// `GET /v0/inboxes/{id}` answers a FLAT object — organization_id, pod_id,
+/// inbox_id, email, display_name, status_until, updated_at, created_at — so
+/// the address is the top-level `email` (read live 2026-12-05).
+std::string EmailAdapter::OwnInboxAddress() {
+    auto* rt = m_runtime.get();
+    HttpClient::Request req;
+    req.timeout_seconds = 10;
+    req.url = GetString(rt->config, "api_url", "https://api.agentmail.to") +
+              "/v0/inboxes/" + GetString(rt->config, "inbox_id");
+    req.headers["Authorization"] = "Bearer " + GetString(rt->config, "api_key");
+    const auto resp = m_ctx.httpClient.Execute(req);
+    if (resp.status_code != 200) return "";
+    const Json::Value inbox = ParseJson(resp.body);
+    return BareAddress(GetString(inbox, "email"));
+}
+
+/// The message behind a listing entry, read in full. The listing is a
+/// summary: its entries carry no body (no text, no html, no extracted_text —
+/// only a short preview), so the poll path reads a message before it
+/// dispatches it. `error` receives the reason it could not be read (empty
+/// otherwise); `out` is left untouched on failure.
+bool EmailAdapter::FetchFullMessage(const std::string& messageId, Json::Value& out,
+                                    std::string& error) {
+    auto* rt = m_runtime.get();
+    error.clear();
+    HttpClient::Request req;
+    req.timeout_seconds = 10;
+    // The id is bracketed on the wire ("<...@email.amazonses.com>"); raw
+    // angle brackets in the path are refused with an empty 400 (live,
+    // 2026-12-05), so the id is percent-encoded.
+    req.url = GetString(rt->config, "api_url", "https://api.agentmail.to") +
+              "/v0/inboxes/" + GetString(rt->config, "inbox_id") +
+              "/messages/" + UrlEncode(messageId);
+    req.headers["Authorization"] = "Bearer " + GetString(rt->config, "api_key");
+    const auto resp = m_ctx.httpClient.Execute(req);
+    if (resp.status_code != 200) {
+        error = "HTTP " + std::to_string(resp.status_code) +
+                (resp.error.empty() ? std::string() : " (" + resp.error + ")");
+        return false;
+    }
+    const Json::Value full = ParseJson(resp.body);
+    if (!full.isObject()) {
+        error = "the message is not a JSON object";
+        return false;
+    }
+    out = full;
+    return true;
+}
+
+/// The listing reader shared by enrollment and every poll pass. `error`
+/// receives the reason a page could not be read (empty otherwise).
+///
+/// Only `limit` and `page_token` are sent — the pair the live paging probe
+/// verified (stable position cursors, strictly older pages, no overlap). No
+/// include_* flag either: the listing then holds what a clean
+/// `message.received` delivers, while spam, blocked and unauthenticated
+/// mail stay out.
+std::function<EmailListingPage(const std::string& token)>
+EmailAdapter::MakeListingFetcher(std::string& error) {
+    auto* rt = m_runtime.get();
+    const std::string apiKey = GetString(rt->config, "api_key");
+    const std::string apiBase = GetString(rt->config, "api_url", "https://api.agentmail.to");
+    const std::string listUrl = apiBase + "/v0/inboxes/" + GetString(rt->config, "inbox_id") +
+                                "/messages?limit=" + std::to_string(kEmailPollPageSize);
+    error.clear();
+    return [this, apiKey, listUrl, &error](const std::string& token) -> EmailListingPage {
+        EmailListingPage page;
+        HttpClient::Request req;
+        req.timeout_seconds = 10;
+        req.url = token.empty() ? listUrl : listUrl + "&page_token=" + UrlEncode(token);
+        req.headers["Authorization"] = "Bearer " + apiKey;
+
+        const auto resp = m_ctx.httpClient.Execute(req);
+        if (resp.status_code != 200) {
+            error = "HTTP " + std::to_string(resp.status_code) +
+                    (resp.error.empty() ? std::string() : " (" + resp.error + ")");
+            return page;
+        }
+        const Json::Value json = ParseJson(resp.body);
+        if (!json.isObject() || !json["messages"].isArray()) {
+            error = "the listing is not a JSON object with a messages array";
+            return page;
+        }
+        page.ok = true;
+        for (const auto& msg : json["messages"]) page.messages.push_back(msg);
+        page.nextPageToken = GetString(json, "next_page_token");
+        return page;
+    };
+}
+
+/// Enrollment: place an ABSENT cursor at the newest message the inbox
+/// already holds. That is what makes "no cursor" mean "skip what exists".
+/// Runs once at adapter start, before any transport exists, and again from
+/// a poll pass if that attempt failed. `detail` receives the reason for a
+/// failure (empty otherwise).
+EmailAdapter::EnrollResult EmailAdapter::EnrollCursor(std::string& detail) {
+    detail.clear();
+    {
+        std::lock_guard<std::mutex> lock(m_cursorMutex);
+        if (m_cursor.enrolled) return EnrollResult::AlreadyEnrolled;
+    }
+    std::string fetchError;
+    const auto fetchPage = MakeListingFetcher(fetchError);
+    const EmailEnrollResult enroll = FindNewestEmail(fetchPage);
+    if (!enroll.ok) {
+        detail = std::string("the listing could not be read to its end (") +
+                 EmailWalkStopName(enroll.stop) +
+                 (fetchError.empty() ? std::string() : ": " + fetchError) + ")";
+        return EnrollResult::ListingUnreadable;
+    }
+    std::lock_guard<std::mutex> lock(m_cursorMutex);
+    if (m_cursor.enrolled) return EnrollResult::AlreadyEnrolled;  // moved meanwhile
+    if (PlaceCursorLocked(enroll.newest, true) == CursorSave::Failed) {
+        detail = "the config store did not accept the cursor row";
+        return EnrollResult::NotSaved;
+    }
+    ALOG_INFO("email", "[" << m_runtime->channel_name << "] poll cursor enrolled at "
+              << (enroll.newest.messageId.empty()
+                      ? std::string("an empty inbox")
+                      : enroll.newest.createdAt + " (" + enroll.newest.messageId + ")")
+              << " — " << enroll.seen << " message(s) already in the inbox are skipped; "
+                 "the poll path dispatches only mail newer than this position");
+    return EnrollResult::Enrolled;
+}
+
 void EmailAdapter::PollLoop() {
     auto* rt = m_runtime.get();
     ALOG_INFO("email", "Poll loop started for " << rt->channel_name);
@@ -219,58 +500,189 @@ void EmailAdapter::PollLoop() {
 /// One HTTP poll pass (explicit transport=poll and the #60 degraded-mode
 /// bridge share this). Paces itself via rt->next_attempt: 25s after a
 /// clean pass, 30s after a failed one.
+///
+/// Dispatches exactly what is strictly newer than the cursor, oldest first,
+/// with no cap — and only after moving the saved cursor past each message,
+/// before that message goes out. A pass that cannot keep that contract
+/// stops, and its log line says how much had gone out before it did.
 bool EmailAdapter::PollOnce() {
     auto* rt = m_runtime.get();
-    auto now = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
 
-    std::string apiKey = GetString(rt->config, "api_key");
-    std::string inboxId = GetString(rt->config, "inbox_id");
-    std::string apiBase = GetString(rt->config, "api_url", "https://api.agentmail.to");
+    std::string lastFetchError;
+    const auto fetchPage = MakeListingFetcher(lastFetchError);
 
-    HttpClient::Request req;
-    req.method = "GET";
-    req.url = apiBase + "/v0/inboxes/" + inboxId + "/messages";
-    req.headers["Authorization"] = "Bearer " + apiKey;
-
-    auto resp = m_ctx.httpClient.Execute(req);
-    if (resp.status_code != 200) {
+    const auto cleanPass = [&]() {
+        rt->consecutive_errors = 0;
+        rt->next_attempt = now + std::chrono::seconds(25);
+        return true;
+    };
+    const auto abortPass = [&](const std::string& why) {
         rt->consecutive_errors++;
-        rt->next_attempt = now + std::chrono::seconds(30);
+        rt->next_attempt = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        ALOG_ERROR("email", "[" << rt->channel_name << "] poll pass aborted: " << why
+                  << " (next attempt in 30s)");
         return false;
+    };
+
+    // --- Absent cursor (the start-time enrollment failed): enroll now. ---
+    // Nothing is dispatched on this pass: everything in the inbox is, by
+    // definition, at or below the position just placed.
+    std::string detail;
+    const EnrollResult enrolled = EnrollCursor(detail);
+    if (enrolled == EnrollResult::Enrolled) return cleanPass();
+    if (enrolled != EnrollResult::AlreadyEnrolled) {
+        return abortPass("the cursor could not be enrolled — " + detail +
+                         "; nothing was dispatched");
     }
 
-    auto json = ParseJson(resp.body);
-    auto& messages = json["messages"];
-    if (messages.isArray()) {
-        for (const auto& msg : messages) {
-            std::string messageId = GetString(msg, "message_id");
-            if (!rt->RememberEventStr(messageId)) continue;
+    // --- Catch-up: everything strictly newer than the cursor. -------------
+    EmailCursor cursor;
+    {
+        std::lock_guard<std::mutex> lock(m_cursorMutex);
+        cursor = m_cursor;
+    }
+    const EmailWalkResult walk = WalkEmailListing(cursor, fetchPage);
 
-            // Self-send guard: the messages list includes mail we sent
-            // (from == own inbox address). The WS path never sees these
-            // (label=sent fires no message.received); the poll path would
-            // loop on them. Address resolved lazily, once.
-            if (m_pollOwnAddress.empty()) {
-                HttpClient::Request ar;
-                ar.method = "GET";
-                ar.url = apiBase + "/v0/inboxes/" + inboxId;
-                ar.headers["Authorization"] = "Bearer " + apiKey;
-                auto aresp = m_ctx.httpClient.Execute(ar);
-                if (aresp.status_code == 200) {
-                    auto aj = ParseJson(aresp.body);
-                    m_pollOwnAddress = GetString(aj["inbox"], "address");
-                }
+    // An incomplete walk dispatches NOTHING. Candidates arrive newest-first,
+    // so an interrupted walk has collected the NEWEST slice of the backlog;
+    // dispatching it would move the cursor past messages the walk never
+    // reached, and those would be skipped for good.
+    if (walk.stop == EmailWalkStop::FetchFailed) {
+        return abortPass("listing fetch failed after " + std::to_string(walk.pages) +
+                         " page(s)" +
+                         (lastFetchError.empty() ? std::string() : ": " + lastFetchError) +
+                         " — nothing was dispatched");
+    }
+    if (walk.stop == EmailWalkStop::TokenRepeated || walk.stop == EmailWalkStop::PageLimit) {
+        return abortPass(std::string("listing walk incomplete (") + EmailWalkStopName(walk.stop) +
+                         ") with " + std::to_string(walk.candidates.size()) +
+                         " newer message(s) seen — nothing was dispatched");
+    }
+    if (walk.candidates.empty()) {
+        ALOG_DEBUG("email", "[" << rt->channel_name << "] poll pass: nothing newer than "
+                  << "the cursor");
+        return cleanPass();
+    }
+
+    // Self-send guard. The listing includes what this inbox sent itself; the
+    // websocket never sees that (label=sent fires no message.received). The
+    // `sent` label is the first signal and the sender address the second —
+    // and an address that cannot be read makes own mail UNRECOGNISABLE, so
+    // the pass stops here rather than guess.
+    if (m_pollOwnAddress.empty()) m_pollOwnAddress = OwnInboxAddress();
+    if (m_pollOwnAddress.empty()) {
+        return abortPass("the inbox's own address could not be read, so own sent mail "
+                         "cannot be recognised — nothing was dispatched");
+    }
+    const std::set<std::string> ownAddresses{m_pollOwnAddress};
+
+    // Oldest first — by the cursor's total order, NOT by reversed listing
+    // order: inside one millisecond the listing may order ids either way, and
+    // dispatching a larger id first would strand its smaller neighbours
+    // below the cursor forever.
+    std::vector<EmailMessageKey> keys;
+    std::vector<size_t> order;
+    keys.reserve(walk.candidates.size());
+    order.reserve(walk.candidates.size());
+    for (size_t i = 0; i < walk.candidates.size(); ++i) {
+        // The walk collects only entries this accepts.
+        EmailMessageKey key;
+        (void)EmailKeyFromMessage(walk.candidates[i], key);
+        keys.push_back(key);
+        order.push_back(i);
+    }
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return CompareEmailKeys(keys[a], keys[b]) < 0;
+    });
+
+    size_t dispatched = 0, skippedOwn = 0, skippedAccounted = 0, summaries = 0;
+    for (const size_t i : order) {
+        const Json::Value& msg = walk.candidates[i];
+
+        // Own sent mail is accounted for, never dispatched: the cursor moves
+        // past it, so that no later pass walks it again.
+        if (IsOwnEmail(msg, ownAddresses)) {
+            std::lock_guard<std::mutex> lock(m_cursorMutex);
+            if (EmailCursorAllows(m_cursor, keys[i]) &&
+                PlaceCursorLocked(keys[i], false) == CursorSave::Failed) {
+                return abortPass("the cursor could not be saved at " + keys[i].createdAt +
+                                 " (" + keys[i].messageId + "); " +
+                                 std::to_string(dispatched) +
+                                 " message(s) were dispatched before it, the rest wait");
             }
-            if (!m_pollOwnAddress.empty() && GetString(msg, "from") == m_pollOwnAddress)
-                continue;
-
-            ProcessMessage(msg);
+            ++skippedOwn;
+            continue;
         }
+
+        // The exact predicate, before anything is read: the walk collects by
+        // timestamp, so the cursor's own message — and its smaller-id tie
+        // neighbours — are candidates on every pass. They are accounted for
+        // and never fetched.
+        {
+            std::lock_guard<std::mutex> lock(m_cursorMutex);
+            if (!EmailCursorAllows(m_cursor, keys[i])) {
+                ++skippedAccounted;
+                continue;
+            }
+        }
+
+        // The listing entry is a summary (no body), so the message is read
+        // in full BEFORE its position is recorded: a message is only ever
+        // marked accounted once its body is at hand. One that cannot be read
+        // still goes out — as its summary, with a note — rather than being
+        // lost to the poll path.
+        Json::Value full = msg;
+        std::string fetchError;
+        const bool readInFull = FetchFullMessage(keys[i].messageId, full, fetchError);
+
+        {
+            std::lock_guard<std::mutex> lock(m_cursorMutex);
+            if (!EmailCursorAllows(m_cursor, keys[i])) {
+                // The websocket path moved the cursor past it meanwhile.
+                ++skippedAccounted;
+                continue;
+            }
+            if (PlaceCursorLocked(keys[i], false) == CursorSave::Failed) {
+                return abortPass("the cursor could not be saved at " + keys[i].createdAt +
+                                 " (" + keys[i].messageId + "); " +
+                                 std::to_string(dispatched) +
+                                 " message(s) were dispatched before it, the rest wait");
+            }
+            if (!rt->RememberEventStr(keys[i].messageId)) {
+                // Already in the shared dedup set: the websocket path
+                // dispatched it and could not save that position (its own
+                // log line says so). Accounted for now.
+                ++skippedAccounted;
+                continue;
+            }
+        }
+
+        if (!readInFull) {
+            ++summaries;
+            ALOG_WARNING("email", "[" << rt->channel_name << "] poll: message "
+                      << keys[i].messageId << " could not be read in full (" << fetchError
+                      << ") — dispatching its listing summary, whose body is missing");
+            std::string note =
+                "[Poll fallback: the body of this message could not be fetched. "
+                "Read it with the email tool.]";
+            const std::string preview = GetString(msg, "preview");
+            if (!preview.empty()) note += "\n\nPreview: " + preview;
+            full["text"] = note;
+        }
+        ProcessMessage(full);
+        ++dispatched;
     }
 
-    rt->consecutive_errors = 0;
-    rt->next_attempt = now + std::chrono::seconds(25);
-    return true;
+    if (dispatched > 0 || skippedOwn > 0 || skippedAccounted > 0 || summaries > 0 ||
+        walk.skippedUnpositionable > 0) {
+        ALOG_INFO("email", "[" << rt->channel_name << "] poll pass: dispatched " << dispatched
+                  << " (" << summaries << " as summary only), own sent skipped " << skippedOwn
+                  << ", already accounted " << skippedAccounted
+                  << ", unusable stamp/id " << walk.skippedUnpositionable
+                  << " (" << walk.pages << " page(s), " << EmailWalkStopName(walk.stop) << ")");
+    }
+    return cleanPass();
 }
 
 void EmailAdapter::ProcessMessage(const Json::Value& msg) {
@@ -1141,15 +1553,34 @@ void NextcloudAdapter::RunLoop() {
     bool respondInGroupOnMention = GetString(rt->config, "respond_in_group_on_mention", "true") != "false";
     std::string mentionTrigger = GetString(rt->config, "group_mention_trigger", "@" + username);
 
-    // Parse watch_tokens
-    std::vector<std::string> watchTokens;
-    std::string watchTokensJson = GetString(rt->config, "watch_tokens");
-    if (!watchTokensJson.empty()) {
-        auto arr = ParseJson(watchTokensJson);
-        if (arr.isArray()) {
-            for (Json::ArrayIndex i = 0; i < arr.size(); ++i)
-                if (arr[i].isString()) watchTokens.push_back(arr[i].asString());
-        }
+    // #324 voice inbound: STT endpoint (e.g. http://stt:8080). Empty means
+    // voice notes still wake the session, but as failure markers — the gap
+    // stays visible in the wake and the log instead of audio silently
+    // skipping.
+    std::string sttUrl = GetString(rt->config, "stt_url");
+    while (!sttUrl.empty() && sttUrl.back() == '/') sttUrl.pop_back();
+
+    // #337-notify: opt-in call lifecycle notices (default false). When on,
+    // call_started / call_ended / call_ended_everyone system messages in
+    // watched rooms become agent notices instead of silent drops.
+    const bool notifyCalls =
+        GetString(rt->config, "notify_calls", "false") == "true";
+
+    // #370: the watch list in both stored shapes — an array of room
+    // tokens, or that array encoded as a string (what the admin form
+    // writes). A list that could not be read in full is logged here once,
+    // instead of passing as "every room" without a trace.
+    const auto watch = ParseWatchTokens(rt->config);
+    std::vector<std::string> watchTokens = watch.tokens;
+    if (!watch.problem.empty()) {
+        ALOG_WARNING("nextcloud", "[" << rt->channel_name << "] watch_tokens "
+                      << watch.problem << " — following "
+                      << (watchTokens.empty()
+                              ? std::string("every room")
+                              : std::to_string(watchTokens.size()) +
+                                    " room(s) that could be read")
+                      << ". Expected a JSON array of room tokens, or that "
+                         "array as a string.");
     }
 
     auto isDm = [](int convType) { return convType == 1 || convType == 6; };
@@ -1161,7 +1592,42 @@ void NextcloudAdapter::RunLoop() {
     };
     std::unordered_map<std::string, ConvState> conversations;
 
-    auto syncConversationList = [&]() {
+    // The account's user id: resolved once (GET /ocs/v2.php/cloud/user) and
+    // retried at room-sync cadence while it is still unknown. `username`
+    // above is the LOGIN name — for an account that logs in with its e-mail
+    // address it never equals the user id Talk puts in `actorId` and in
+    // mention `messageParameters[].id`, which left own posts un-skipped.
+    // While the id is unresolved the comparisons stay login-name-only (the
+    // old behavior) and the log says so. Never logs the credential, the
+    // login name or the response body.
+    std::string userId;
+    auto resolveUserId = [&]() -> bool {
+        HttpClient::Request req;
+        req.method = "GET";
+        req.url = serverUrl + "/ocs/v2.php/cloud/user?format=json";
+        req.headers["Accept"] = "application/json";
+        req.headers["OCS-APIREQUEST"] = "true";
+        req.headers["Authorization"] = authHeader;
+        req.follow_redirects = false;
+
+        const auto resp = m_ctx.httpClient.Execute(req);
+        const std::string resolved =
+            NextcloudAdapter::ParseUserIdentity(resp.status_code, resp.body);
+        if (resolved.empty()) {
+            ALOG_WARNING("nextcloud", "User id unresolved for "
+                         << rt->channel_name << " (" << resp.status_code
+                         << ") - own messages are skipped by login name only");
+            return false;
+        }
+        userId = resolved;
+        ALOG_DEBUG("nextcloud", "User id resolved for " << rt->channel_name
+                  << " (it "
+                  << (userId == username ? "equals" : "differs from")
+                  << " the login name)");
+        return true;
+    };
+
+    auto syncConversationList = [&]() -> bool {
         HttpClient::Request req;
         req.method = "GET";
         req.url = apiBase + "/room?format=json";
@@ -1171,10 +1637,22 @@ void NextcloudAdapter::RunLoop() {
         req.follow_redirects = false;
 
         auto resp = m_ctx.httpClient.Execute(req);
-        if (resp.status_code != 200) return;
+        if (resp.status_code != 200) {
+            if (resp.status_code == 401 || resp.status_code == 403)
+                ALOG_ERROR("nextcloud", "Room sync: credentials rejected ("
+                           << resp.status_code << ") for " << rt->channel_name);
+            else
+                ALOG_WARNING("nextcloud", "Room sync failed (" << resp.status_code
+                             << ") for " << rt->channel_name);
+            return false;
+        }
 
         auto data = ParseJson(resp.body);
-        if (!data.isMember("ocs") || !data["ocs"]["data"].isArray()) return;
+        if (!data.isMember("ocs") || !data["ocs"]["data"].isArray()) {
+            ALOG_WARNING("nextcloud", "Room sync: unexpected payload for "
+                         << rt->channel_name);
+            return false;
+        }
 
         for (const auto& room : data["ocs"]["data"]) {
             std::string token = GetString(room, "token");
@@ -1211,8 +1689,10 @@ void NextcloudAdapter::RunLoop() {
                 conversations[token].displayName = displayName;
             }
         }
+        return true;
     };
 
+    resolveUserId();
     syncConversationList();
     auto lastRoomSync = std::chrono::steady_clock::now();
     const auto roomSyncInterval = std::chrono::seconds(60);
@@ -1222,7 +1702,11 @@ void NextcloudAdapter::RunLoop() {
             auto now = std::chrono::steady_clock::now();
 
             if (now - lastRoomSync > roomSyncInterval) {
-                syncConversationList();
+                if (userId.empty()) resolveUserId();
+                if (syncConversationList())
+                    rt->consecutive_errors = 0;
+                else
+                    rt->consecutive_errors++;
                 lastRoomSync = now;
             }
 
@@ -1231,6 +1715,7 @@ void NextcloudAdapter::RunLoop() {
                 continue;
             }
 
+            bool authFailure = false;
             for (auto& [token, conv] : conversations) {
                 if (!rt->active) break;
 
@@ -1249,11 +1734,31 @@ void NextcloudAdapter::RunLoop() {
                 req.timeout_seconds = 35;
 
                 auto resp = m_ctx.httpClient.Execute(req);
-                if (resp.status_code == 304) continue;
-                if (resp.status_code != 200) continue;
+                if (resp.status_code == 304) { rt->consecutive_errors = 0; continue; }
+                if (resp.status_code != 200) {
+                    const bool authRejected =
+                        (resp.status_code == 401 || resp.status_code == 403);
+                    if (authRejected)
+                        ALOG_ERROR("nextcloud", "Poll: credentials rejected ("
+                                   << resp.status_code << ") in \""
+                                   << conv.displayName
+                                   << "\" - check server_url/username/app_password");
+                    else
+                        ALOG_WARNING("nextcloud", "Poll failed (" << resp.status_code
+                                     << ") in \"" << conv.displayName << "\"");
+                    rt->consecutive_errors++;
+                    authFailure = authRejected;
+                    break;
+                }
 
                 auto data = ParseJson(resp.body);
-                if (!data.isMember("ocs") || !data["ocs"]["data"].isArray()) continue;
+                if (!data.isMember("ocs") || !data["ocs"]["data"].isArray()) {
+                    ALOG_WARNING("nextcloud", "Poll: unexpected payload in \""
+                                 << conv.displayName << "\"");
+                    rt->consecutive_errors++;
+                    break;
+                }
+                rt->consecutive_errors = 0;
 
                 for (const auto& msg : data["ocs"]["data"]) {
                     int msgId = msg.isMember("id") ? msg["id"].asInt() : 0;
@@ -1266,13 +1771,68 @@ void NextcloudAdapter::RunLoop() {
                             std::to_string(conv.lastMsgId));
                     }
 
-                    // Skip system/bot/own messages
+                    // Skip system/bot/own messages. #337-notify: the
+                    // watermark above has already advanced past this message
+                    // — for drops AND notices alike — so a filtered message
+                    // is never re-delivered (unchanged from the pre-#337
+                    // drop behavior). The conversations map holds watched
+                    // rooms only (syncConversationList applies the
+                    // watch_tokens filter), so every room reaching this
+                    // branch is watched.
                     std::string systemMsg = GetString(msg, "systemMessage");
-                    if (!systemMsg.empty()) continue;
+                    if (!systemMsg.empty()) {
+                        const CallNotice notice =
+                            EvaluateCallNotice(systemMsg, notifyCalls, true);
+                        if (notice == CallNotice::None) continue;
+
+                        // One short line carrying the room TOKEN — the
+                        // channels-tool join verb takes the token, not the
+                        // display name — plus the display name and the join
+                        // command itself.
+                        std::string noticePrompt =
+                            "[Nextcloud Talk call notice]\n"
+                            + FormatCallNotice(notice, conv.displayName,
+                                               token);
+
+                        // Same routing/session identity as chat from this
+                        // room (peer:<token> -> nextcloud:{dm|group} session),
+                        // so the notice lands in the conversation that can
+                        // act on it.
+                        Json::Value noticeMeta;
+                        Json::Value noticeOrigin;
+                        noticeOrigin["modality"] = "event";
+                        if (!isDm(conv.type))
+                            noticeOrigin["channel"] = conv.displayName;
+                        noticeMeta["origin"] = noticeOrigin;
+                        noticeMeta["room_token"] = token;
+                        noticeMeta["chat_type"] =
+                            isDm(conv.type) ? "dm" : "group";
+                        noticeMeta["event"] =
+                            notice == CallNotice::Started ? "call_started"
+                                                          : "call_ended";
+                        // A call-started notice must not sit behind an
+                        // aggregation window or a response cooldown — the
+                        // kernel dispatch path honors this flag by routing
+                        // straight to the session (queue lane skipped).
+                        noticeMeta["bypass_queue"] = true;
+                        Json::StreamWriterBuilder nwb;
+                        nwb["indentation"] = "";
+
+                        Dispatch("peer:" + token, noticePrompt,
+                                 isDm(conv.type) ? "nextcloud:dm"
+                                                 : "nextcloud:group",
+                                 Json::writeString(nwb, noticeMeta));
+
+                        ALOG_DEBUG("nextcloud", "Call notice ("
+                                  << systemMsg << ") in " << conv.displayName
+                                  << " (token=" << token
+                                  << ", id=" << msgId << ")");
+                        continue; // system messages never take the chat path
+                    }
                     std::string actorType = GetString(msg, "actorType");
                     if (actorType == "bots") continue;
                     std::string actorId = GetString(msg, "actorId");
-                    if (actorId == username) continue;
+                    if (IsSelfId(actorId, username, userId)) continue;
 
                     std::string messageText = GetString(msg, "message");
                     if (messageText.empty()) continue;
@@ -1280,11 +1840,47 @@ void NextcloudAdapter::RunLoop() {
                     std::string actorName = GetString(msg, "actorDisplayName");
                     if (actorName.empty()) actorName = actorId;
 
+                    // Talk renders mentions as "{mention-userN}" placeholders in
+                    // the message text; the literal "@user" trigger survives only
+                    // in plain-text posts. messageParameters is the ground truth
+                    // (and arrives as [] when empty — the PHP empty-array quirk).
+                    const Json::Value noParams(Json::arrayValue);
+                    const Json::Value& mentionParams =
+                        (msg.isMember("messageParameters")
+                         && msg["messageParameters"].isObject())
+                            ? msg["messageParameters"] : noParams;
+                    bool mentionedViaParams = false;
+                    if (mentionParams.isObject()) {
+                        for (const auto& key : mentionParams.getMemberNames()) {
+                            const Json::Value& p = mentionParams[key];
+                            if (p.isObject()
+                                && p.get("type", "").asString() == "user"
+                                && IsSelfId(p.get("id", "").asString(),
+                                            username, userId))
+                                mentionedViaParams = true;
+                        }
+                    }
+
+                    // #324: voice-note detection. Voice notes carry no text
+                    // (the raw message renders the actor name) and cannot
+                    // carry mentions — the file parameter is the signal.
+                    std::string voiceFile, voiceMime;
+                    const bool isVoiceNote =
+                        DetectVoiceNote(msg, voiceFile, voiceMime);
+
                     bool shouldDispatch = false;
-                    if (isDm(conv.type) && respondInDm) {
+                    if (isVoiceNote) {
+                        // A voice note cannot carry a mention trigger: DMs
+                        // wake like text; group rooms wake only in
+                        // all-message mode (#306). Mention-only rooms stay
+                        // quiet on voice — documented MVP limitation.
+                        shouldDispatch = (isDm(conv.type) && respondInDm)
+                            || (!isDm(conv.type) && !respondInGroupOnMention);
+                    } else if (isDm(conv.type) && respondInDm) {
                         shouldDispatch = true;
                     } else if (!isDm(conv.type) && respondInGroupOnMention) {
-                        if (messageText.find(mentionTrigger) != std::string::npos)
+                        if (mentionedViaParams
+                            || messageText.find(mentionTrigger) != std::string::npos)
                             shouldDispatch = true;
                     } else if (!isDm(conv.type) && !respondInGroupOnMention) {
                         shouldDispatch = true;
@@ -1293,6 +1889,26 @@ void NextcloudAdapter::RunLoop() {
 
                     // Strip mention trigger
                     std::string cleanText = messageText;
+                    // Render "{mention-*}" placeholders as "@name" first (Talk's
+                    // stored form). Our own mention is removed outright; others
+                    // stay readable in the prompt.
+                    if (mentionParams.isObject()) {
+                        for (const auto& key : mentionParams.getMemberNames()) {
+                            if (key.rfind("mention-", 0) != 0) continue;
+                            const Json::Value& p = mentionParams[key];
+                            if (!p.isObject()) continue;
+                            const bool isUs = p.get("type", "").asString() == "user"
+                                && IsSelfId(p.get("id", "").asString(),
+                                            username, userId);
+                            const std::string token = "{" + key + "}";
+                            const std::string repl =
+                                isUs ? std::string()
+                                     : "@" + p.get("name", p.get("id", "")).asString();
+                            size_t pos;
+                            while ((pos = cleanText.find(token)) != std::string::npos)
+                                cleanText.replace(pos, token.size(), repl);
+                        }
+                    }
                     if (!mentionTrigger.empty()) {
                         size_t pos;
                         while ((pos = cleanText.find(mentionTrigger)) != std::string::npos)
@@ -1301,38 +1917,102 @@ void NextcloudAdapter::RunLoop() {
                             cleanText.erase(0, 1);
                     }
 
+                    // #324: replace the body with the transcript — the
+                    // voice note's raw text is the actor name, not content.
+                    // Every failure stays loud: the wake carries a marker so
+                    // the session and the log both see the gap.
+                    bool voiceTranscribed = false;
+                    if (isVoiceNote) {
+                        std::string transcript;
+                        // The rendered body is the sender's caption when one
+                        // was attached (the actor name otherwise, Nov 17
+                        // probe) — keep it as context; the transcript is
+                        // the content.
+                        const std::string caption = cleanText;
+                        if (sttUrl.empty()) {
+                            ALOG_WARNING("nextcloud", "Voice note '"
+                                        << voiceFile << "' from " << actorName
+                                        << " but stt_url is unset - "
+                                           "dispatching marker");
+                        } else {
+                            const std::string audio =
+                                FetchSharedFileBytes(serverUrl, authHeader,
+                                                     username, voiceFile);
+                            if (audio.empty()) {
+                                ALOG_WARNING("nextcloud", "Voice note '"
+                                            << voiceFile << "' not fetchable "
+                                               "via received shares");
+                            } else {
+                                transcript = TranscribeAudio(
+                                    sttUrl, voiceFile, voiceMime, audio);
+                                voiceTranscribed = !transcript.empty();
+                            }
+                        }
+                        cleanText = transcript.empty()
+                            ? "[voice note '" + voiceFile
+                              + "' - transcription unavailable]"
+                            : transcript;
+                        if (!caption.empty() && caption != actorName)
+                            cleanText += "\n[voice note caption: " + caption
+                                         + "]";
+                    }
+
+                    // #324 follow-up (Melvin, Nov 19): no bundled history.
+                    // The session's own chronology covers the room log —
+                    // the poll loop dispatches each new message oldest-first
+                    // as its own user message (the messages API returns
+                    // ascending), so the old "Recent conversation" block
+                    // re-posted context the session already held, including
+                    // its own replies.
                     std::string prompt = "[Nextcloud Talk message from " + actorName;
                     prompt += " in \"" + conv.displayName + "\"";
                     if (isDm(conv.type)) prompt += " (direct message)";
-                    prompt += "]\n" + cleanText;
-
-                    ChannelReplyTarget replyTarget;
-                    replyTarget.channel_name = rt->channel_name;
-                    replyTarget.channel_type = rt->channel_type;
-                    replyTarget.type = ChannelReplyTarget::Chat;
-                    replyTarget.peer_id = token;
+                    if (isVoiceNote)
+                        prompt += voiceTranscribed
+                                      ? " [voice note, transcribed]"
+                                      : " [voice note]";
+                    prompt += "]\n";
+                    prompt += cleanText;
 
                     // Dispatch metadata (#150): origin feeds author_handle for
                     // speaker headers at assembly (#133). Actor id is the stable
                     // Nextcloud identity; conversation display names group chats
-                    // only. Delivery semantics intentionally untouched — Chat
-                    // auto-delivery stays the default.
+                    // only. Chat auto-delivery stays the default; session key and
+                    // reply target come from the shared Dispatch (peer:<token>
+                    // routing, Telegram-style dm/group session typing).
                     Json::Value dispatchMeta;
                     Json::Value origin;
                     origin["user"] = actorName;
                     origin["user_id"] = actorId;
+                    origin["modality"] = isVoiceNote ? "voice" : "text";  // A2
                     if (!isDm(conv.type)) origin["channel"] = conv.displayName;
                     dispatchMeta["origin"] = origin;
+                    dispatchMeta["room_token"] = token;
+                    dispatchMeta["chat_type"] = isDm(conv.type) ? "dm" : "group";
+                    dispatchMeta["reply_instructions"] =
+                        "Replies are delivered automatically. To post explicitly, "
+                        "use the channels tool action=send with this room_token.";
                     Json::StreamWriterBuilder dwb;
                     dwb["indentation"] = "";
                     const std::string dispatchMetadata =
                         Json::writeString(dwb, dispatchMeta);
-                    m_ctx.dispatch(rt->agent_id, "conv:" + token, prompt, "nextcloud",
-                                   replyTarget, dispatchMetadata);
+
+                    const std::string sessionType =
+                        isDm(conv.type) ? "nextcloud:dm" : "nextcloud:group";
+                    Dispatch("peer:" + token, prompt, sessionType, dispatchMetadata);
 
                     ALOG_DEBUG("nextcloud", "Dispatched from " << actorName
                               << " in " << conv.displayName << " (id=" << msgId << ")");
                 }
+            }
+            if (rt->consecutive_errors > 0) {
+                const int backoff = authFailure
+                    ? std::min(600, 60 + rt->consecutive_errors * 30)
+                    : std::min(60, rt->consecutive_errors * 5);
+                ALOG_WARNING("nextcloud", "Backing off " << backoff
+                             << "s (" << rt->consecutive_errors
+                             << " consecutive errors) for " << rt->channel_name);
+                std::this_thread::sleep_for(std::chrono::seconds(backoff));
             }
         } catch (const std::exception& ex) {
             ALOG_ERROR("nextcloud", "Exception: " << ex.what());
@@ -1343,6 +2023,339 @@ void NextcloudAdapter::RunLoop() {
     }
 
     ALOG_INFO("nextcloud", "Talk poll loop stopped for " << rt->channel_name);
+}
+
+namespace {
+// #324: percent-encode a DAV path byte-wise, keeping '/' structure and the
+// unreserved set. channel_detail::UrlEncode encodes whole strings — it
+// would mangle '-' in usernames and '/' in paths.
+std::string EncodeDavPath(const std::string& path) {
+    static const char* kHex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(path.size());
+    for (const char c : path) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (std::isalnum(u) || c == '/' || c == '-' || c == '_'
+            || c == '.' || c == '~') {
+            out += c;
+        } else {
+            out += '%';
+            out += kHex[u >> 4];
+            out += kHex[u & 0x0F];
+        }
+    }
+    return out;
+}
+}  // namespace
+
+// static
+NextcloudAdapter::WatchTokens NextcloudAdapter::ParseWatchTokens(
+        const Json::Value& config) {
+    WatchTokens out;
+
+    if (!config.isMember("watch_tokens") || config["watch_tokens"].isNull())
+        return out;  // not set: every room, nothing to report
+
+    const Json::Value& stored = config["watch_tokens"];
+
+    // Adds a fault to the report; a second fault is joined with a
+    // semicolon.
+    auto report = [&out](const std::string& fault) {
+        if (!out.problem.empty()) out.problem += "; ";
+        out.problem += fault;
+    };
+
+    // One pass over a list of either shape: a string member is a token,
+    // anything else is left out and counted.
+    int skipped = 0;
+    auto readMembers = [&out, &skipped](const Json::Value& list) {
+        for (Json::ArrayIndex i = 0; i < list.size(); ++i) {
+            if (list[i].isString()) out.tokens.push_back(list[i].asString());
+            else ++skipped;
+        }
+    };
+
+    // Parses the text of the string shape. A strict parse also fails when
+    // other text follows the complete document. The default parse accepts
+    // that, and on a document that is cut short it returns false but keeps
+    // the part it read.
+    auto parses = [](const std::string& text, bool strict, Json::Value& value) {
+        Json::CharReaderBuilder builder;
+        builder["failIfExtra"] = strict;
+        std::istringstream stream(text);
+        std::string errors;
+        return Json::parseFromStream(builder, stream, &value, &errors);
+    };
+
+    if (stored.isString()) {
+        const std::string text = stored.asString();
+        // A blank string is "not set", the same as an absent key.
+        const bool blank = std::all_of(text.begin(), text.end(),
+            [](unsigned char c) { return std::isspace(c) != 0; });
+        if (blank) return out;
+
+        Json::Value whole;
+        if (parses(text, true, whole) && whole.isArray()) {
+            readMembers(whole);
+        } else {
+            // Not one complete list. The default parse is the one the poll
+            // loop relied on before this change, and on a document that is
+            // cut short it still leaves the part it read. That part is read
+            // here too, so a broken list never turns into "every room"
+            // where it used to restrict.
+            report("is not one complete list");
+            Json::Value left;
+            parses(text, false, left);
+            if (left.isArray()) {
+                readMembers(left);
+            } else {
+                out.problem = "is not a list of room tokens";
+                return out;
+            }
+        }
+    } else if (stored.isArray()) {
+        readMembers(stored);
+    } else {
+        out.problem = "is not a list of room tokens";
+        return out;
+    }
+
+    if (skipped > 0) {
+        report(std::to_string(skipped) +
+            " member(s) of the list are not strings and were ignored");
+    }
+    return out;
+}
+
+// static
+NextcloudAdapter::CallNotice NextcloudAdapter::EvaluateCallNotice(
+        const std::string& systemMessage,
+        bool notifyCalls,
+        bool roomWatched) {
+    // Talk emits call lifecycle as system messages; identifiers verified
+    // in the installed spreed app (call_started is sent with a silent flag
+    // — never filter on visibility). Only these three become notices;
+    // call_missed / call_left and every other system identifier keep the
+    // drop behavior (per #337-notify scope: start/end only, no missed/left
+    // semantics of their own).
+    if (!notifyCalls || !roomWatched) return CallNotice::None;
+    if (systemMessage == "call_started") return CallNotice::Started;
+    if (systemMessage == "call_ended"
+        || systemMessage == "call_ended_everyone") {
+        return CallNotice::Ended;
+    }
+    return CallNotice::None;
+}
+
+// static
+std::string NextcloudAdapter::FormatCallNotice(
+        CallNotice kind,
+        const std::string& displayName,
+        const std::string& roomToken) {
+    // One short line. The room TOKEN is the actionable part: the channels
+    // tool join verb (plugin "calls", action "join") takes the token, not
+    // the display name — the notice must hand the agent exactly what the
+    // join call needs.
+    if (kind == CallNotice::Started) {
+        return "A call started in \"" + displayName
+            + "\" (room token " + roomToken + "). You can join with the "
+              "channels tool (plugin \"calls\", action \"join\", room \""
+            + roomToken + "\").";
+    }
+    if (kind == CallNotice::Ended) {
+        return "The call in \"" + displayName + "\" (room token "
+            + roomToken + ") ended.";
+    }
+    return {};
+}
+
+// static
+bool NextcloudAdapter::DetectVoiceNote(const Json::Value& msg,
+                                       std::string& fileName,
+                                       std::string& mimetype) {
+    // Live shape (Talk 25, Nov 17 probe): voice notes arrive as
+    // messageType=voice-message with parameters {actor, file}; audio file
+    // shares carry the same file-parameter shape. messageParameters is []
+    // when empty (PHP empty-array quirk).
+    const Json::Value noParams(Json::arrayValue);
+    const Json::Value& params =
+        (msg.isMember("messageParameters")
+         && msg["messageParameters"].isObject())
+            ? msg["messageParameters"] : noParams;
+    if (!params.isObject()) return false;
+
+    const bool voiceMessage =
+        msg.get("messageType", "").asString() == "voice-message";
+    for (const auto& key : params.getMemberNames()) {
+        const Json::Value& p = params[key];
+        if (!p.isObject() || p.get("type", "").asString() != "file") continue;
+        const std::string mime = p.get("mimetype", "").asString();
+        if (!voiceMessage && mime.rfind("audio/", 0) != 0) continue;
+        fileName = p.get("name", "").asString();
+        mimetype = mime.empty() ? "application/octet-stream" : mime;
+        return !fileName.empty();
+    }
+    return false;
+}
+
+std::string NextcloudAdapter::ParseUserIdentity(int statusCode,
+                                                const std::string& body) {
+    // OCS identity payload: {"ocs":{"meta":{...},"data":{"id":"<user id>",
+    // displayname, e-mail, quota, ...}}}. Key names are lower-case on the
+    // wire (live, Dec 3 2026). The status gate comes first: OCS error payloads
+    // also carry a data member (an empty array).
+    if (statusCode != 200) return std::string();
+    const Json::Value root = ParseJson(body);
+    if (!root.isObject() || !root.isMember("ocs")) return std::string();
+    const Json::Value& ocs = root["ocs"];
+    if (!ocs.isObject() || !ocs.isMember("data")) return std::string();
+    const Json::Value& data = ocs["data"];
+    if (!data.isObject()) return std::string();
+    const Json::Value id = data.get("id", Json::Value(""));
+    return id.isString() ? id.asString() : std::string();
+}
+
+bool NextcloudAdapter::IsSelfId(const std::string& id,
+                                const std::string& loginName,
+                                const std::string& userId) {
+    // The empty-id guard also covers an unresolved user id: with both
+    // empty, a parameter that carries no id would compare equal to the
+    // account.
+    if (id.empty()) return false;
+    return id == loginName || id == userId;
+}
+
+std::string NextcloudAdapter::FetchSharedFileBytes(
+        const std::string& serverUrl, const std::string& authHeader,
+        const std::string& username, const std::string& fileName) {
+    // Route proven live Nov 17 (#324 probe): room file shares appear in the
+    // recipient's received-shares list with file_target in the RECIPIENT's
+    // own DAV namespace; a direct GET on the sharer's path 404s.
+    HttpClient::Request list;
+    list.method = "GET";
+    list.url = serverUrl + "/ocs/v2.php/apps/files_sharing/api/v1/shares"
+               "?format=json&shared_with_me=true&limit=100";
+    list.headers["Accept"] = "application/json";
+    list.headers["OCS-APIREQUEST"] = "true";
+    list.headers["Authorization"] = authHeader;
+    list.follow_redirects = false;
+    list.timeout_seconds = 15;
+
+    auto resp = m_ctx.httpClient.Execute(list);
+    if (resp.status_code != 200) {
+        ALOG_WARNING("nextcloud", "Received-shares list failed ("
+                     << resp.status_code << ") as " << username);
+        return {};
+    }
+    auto data = ParseJson(resp.body);
+    if (!data.isMember("ocs") || !data["ocs"]["data"].isArray()) {
+        ALOG_WARNING("nextcloud", "Received-shares: unexpected payload as "
+                     << username);
+        return {};
+    }
+
+    // #324 acceptance fix (Nov 18): composer voice notes ride the sender's
+    // per-room FOLDER share (room share + per-user derivations) — a bare
+    // basename match never sees them. Candidate order: direct basename
+    // matches, then directory-mount children (mount + "/" + file name).
+    const std::vector<std::string> targets =
+        ResolveShareGetTargets(data["ocs"]["data"], fileName);
+    if (targets.empty()) {
+        ALOG_WARNING("nextcloud", "No received share matches '" << fileName
+                     << "' for " << username);
+        return {};
+    }
+
+    for (size_t i = 0; i < targets.size(); ++i) {
+        HttpClient::Request get;
+        get.method = "GET";
+        get.url = serverUrl + "/remote.php/dav/files/"
+                  + EncodeDavPath("/" + username + targets[i]);
+        get.headers["Accept"] = "application/octet-stream";
+        get.headers["Authorization"] = authHeader;
+        get.follow_redirects = false;
+        get.timeout_seconds = 30;
+
+        auto file = m_ctx.httpClient.Execute(get);
+        if (file.status_code == 200) return file.body;
+        // A 404 on a directory-child candidate is expected (not every
+        // mount holds the file); the last failure stays loud either way.
+        if (file.status_code != 404 || i + 1 == targets.size()) {
+            ALOG_WARNING("nextcloud", "Shared-file DAV GET failed ("
+                         << file.status_code << ") for " << targets[i]);
+        }
+    }
+    return {};
+}
+
+// static
+std::vector<std::string> NextcloudAdapter::ResolveShareGetTargets(
+        const Json::Value& shares, const std::string& fileName) {
+    // Live shape (Nov 18 acceptance, Melvin's composer voice note in
+    // animus-lab): direct file shares carry audio/wav with the file name
+    // as the file_target basename; composer voice notes instead share the
+    // sender's per-room folder (httpd/unix-directory) and the wav is a
+    // child of that mount — DAV GET mount + "/" + name returned the full
+    // audio live (200, 751724 bytes).
+    std::vector<std::string> direct, children;
+    if (!shares.isArray()) return direct;
+    for (const auto& share : shares) {
+        const std::string ft = GetString(share, "file_target");
+        if (ft.empty()) continue;
+        const size_t slash = ft.find_last_of('/');
+        const std::string base =
+            (slash == std::string::npos) ? ft : ft.substr(slash + 1);
+        if (base == fileName) {
+            direct.push_back(ft);  // MVP: direct basename match
+        } else if (GetString(share, "mimetype")
+                       == "httpd/unix-directory") {
+            children.push_back(ft + "/" + fileName);  // folder-mount child
+        }
+    }
+    direct.insert(direct.end(), children.begin(), children.end());
+    return direct;
+}
+
+std::string NextcloudAdapter::TranscribeAudio(
+        const std::string& sttUrl, const std::string& fileName,
+        const std::string& mimetype, const std::string& audioBytes) {
+    // Whisper server contract — the same service the stt package calls:
+    // multipart POST /inference, file field + response_format=json. The
+    // server converts formats (ffmpeg), so the stored mimetype rides along.
+    const std::string boundary = "----animus-kernel-7b3d324";
+    std::string body;
+    body.reserve(audioBytes.size() + 256);
+    body += "--" + boundary + "\r\n";
+    body += "Content-Disposition: form-data; name=\"file\"; filename=\""
+            + fileName + "\"\r\n";
+    body += "Content-Type: " + mimetype + "\r\n\r\n";
+    body += audioBytes;
+    body += "\r\n--" + boundary + "\r\n";
+    body += "Content-Disposition: form-data; name=\"response_format\"\r\n\r\n";
+    body += "json\r\n";
+    body += "--" + boundary + "--\r\n";
+
+    HttpClient::Request req;
+    req.method = "POST";
+    req.url = sttUrl + "/inference";
+    req.headers["Content-Type"] =
+        "multipart/form-data; boundary=" + boundary;
+    req.body = std::move(body);
+    // Long notes on CPU whisper — matches the stt package's 300s ceiling.
+    req.timeout_seconds = 300;
+
+    auto resp = m_ctx.httpClient.Execute(req);
+    if (resp.status_code != 200) {
+        ALOG_ERROR("nextcloud", "STT inference failed (" << resp.status_code
+                   << "): " << resp.body.substr(0, 200));
+        return {};
+    }
+    auto out = ParseJson(resp.body);
+    const std::string text = GetString(out, "text");
+    if (text.empty())
+        ALOG_WARNING("nextcloud", "STT returned empty transcript for "
+                     << fileName);
+    return text;
 }
 
 void NextcloudAdapter::SendReply(const ChannelReplyTarget& target, const std::string& text) {
