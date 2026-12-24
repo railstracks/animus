@@ -15,6 +15,9 @@
 --     NO byte-trim (every chunk <= limit), fence preservation
 --   * backoff: 429 handling, persisted state, expiry clear, Retry-After
 --   * verify: credential failure loud
+--   * send_media (#405): Mastodon's real answers — 202 on a deferred upload,
+--     readiness from the poll's status (206 then 200), 422 and 4xx loud, a
+--     bounded and paced wait, no partial status
 --
 -- NO live account dependency: all HTTP calls hit a mock server table.
 -- ============================================================================
@@ -221,7 +224,6 @@ end
 local uploads = {}
 local mock_upload_responder = nil
 local sleep_calls = 0
-local media_poll_status = "processed"
 function animus.http_upload(url, opts)
     uploads[#uploads + 1] = { url = url, opts = opts }
     if mock_upload_responder then
@@ -229,7 +231,14 @@ function animus.http_upload(url, opts)
     end
     return { status = 200, body = json.encode({ id = tostring(5000 + #uploads) }), headers = {} }
 end
-animus.sleep = function() sleep_calls = sleep_calls + 1 end
+-- #405: the asked-for milliseconds are recorded too. The kernel caps one
+-- sleep at 10 s (LuaSleep in src/kernel/lua/LuaState.cpp), and the length
+-- of the wait is the point of the send_media poll.
+local sleep_ms = {}
+animus.sleep = function(ms)
+    sleep_calls = sleep_calls + 1
+    sleep_ms[#sleep_ms + 1] = ms
+end
 
 -- Capture outbound POST bodies for thread-chain assertions
 local posted = {}
@@ -758,21 +767,52 @@ check("timeline 422 advice points at account_statuses fallback",
     r.error:find("account_statuses", 1, true) ~= nil, r.error)
 
 -- ---------------------------------------------------------------------------
+-- #405: send_media against Mastodon's real answers. Mastodon's media JSON
+-- carries NO `status` field (v4.1.0 through v5.0.0); readiness is the HTTP
+-- status. POST /api/v2/media answers 200 when the file was processed during
+-- the upload (images) and 202 when processing is deferred (video, GIFV,
+-- audio). GET /api/v1/media/<id> answers 206 until processing is complete,
+-- 200 once it is, and 422 when it failed.
+-- ---------------------------------------------------------------------------
 print("== send_media: two-phase upload → poll → post ==")
 reset_config()
 uploads = {}
 mock_upload_responder = nil
-media_poll_status = "processed"
--- media processed-poll route: mock dispatch is LAST MATCH WINS — registered
--- here (late) so the file's catch-all route can't shadow it
+
+-- A small model of the server. media_plan[n] is the script for upload
+-- number n: upload = { status, body } and polls = { { status, body }, ... }
+-- (the last poll answer repeats). Without a plan the server answers an
+-- image processed during the upload: 200, then 200 on every poll.
+local media_plan, media_seen = {}, {}
+local BACKOFF_KEY = "channels." .. PID .. ".backoff_until"
+local function attachment(id, mtype, url, description)
+    return { id = id, type = mtype, url = url, preview_url = url,
+             description = description, blurhash = "LEHV6nWB2yk8pyo0adR*.7kCMdnj" }
+end
+local function ready_image(id)
+    return attachment(id, "image", "https://files.example/" .. id .. "/original.png")
+end
+local function answer(status, body)
+    return { status = status, headers = {},
+             body = type(body) == "string" and body or json.encode(body) }
+end
+mock_upload_responder = function(n)
+    local plan = media_plan[n]
+    if plan and plan.upload then return plan.upload end
+    return answer(200, ready_image(tostring(5000 + n)))
+end
+-- media poll route: mock dispatch is LAST MATCH WINS — registered here
+-- (late) so the file's catch-all route can't shadow it
 mock_add({
     matcher = function(url) return url:find("/api/v1/media/", 1, true) ~= nil end,
     respond = function(url)
         local id = url:match("/api/v1/media/(.+)$")
-        return {
-            status = 200, headers = {},
-            body = json.encode({ id = id, status = media_poll_status })
-        }
+        local n = tonumber(id) - 5000
+        media_seen[n] = (media_seen[n] or 0) + 1
+        local plan = media_plan[n]
+        local scripted = plan and plan.polls
+            and plan.polls[math.min(media_seen[n], #plan.polls)] or nil
+        return scripted or answer(200, ready_image(id))
     end
 })
 -- dedicated phase-3 capture: mock dispatch is LAST MATCH WINS, so this
@@ -784,22 +824,40 @@ mock_add({
     respond = function(url, headers, body)
         send_posts[#send_posts + 1] = { url = url, headers = headers, body = body }
         local data = body and json.decode(body) or {}
-        return {
-            status = 200, headers = {},
-            body = json.encode({
-                id = "7001",
-                url = "https://mastodon.social/@agent/7001",
-                content = data.status or "",
-                visibility = data.visibility or "public"
-            })
-        }
+        return answer(200, {
+            id = "7001",
+            url = "https://mastodon.social/@agent/7001",
+            content = data.status or "",
+            visibility = data.visibility or "public"
+        })
     end
 })
+local function media_reset()
+    uploads = {}
+    media_plan, media_seen = {}, {}
+    sleep_calls, sleep_ms = 0, {}
+    config_store[BACKOFF_KEY] = ""
+    config_store["channels." .. PID .. ".consecutive_errors"] = "0"
+end
+local function sleep_total_ms()
+    local total = 0
+    for _, ms in ipairs(sleep_ms) do total = total + ms end
+    return total
+end
+local function sleep_longest_ms()
+    local longest = 0
+    for _, ms in ipairs(sleep_ms) do if ms > longest then longest = ms end end
+    return longest
+end
+local n_posts
+
+-- image: processed during the upload, ready at the first poll
+media_reset()
 r = call("send_media", {
     text = "two cats, one toot",
     _media_files = {
         { path = "/data/media/ab/cd/abcd.png", filename = "cat1.png", mime = "image/png", alt_text = "a cat" },
-        { path = "/data/media/ef/01/ef01.mp4", filename = "vid.mp4", mime = "video/mp4" }
+        { path = "/data/media/ef/01/ef01.jpg", filename = "cat2.jpg", mime = "image/jpeg" }
     }
 })
 check("send_media success", r.success == true, r.error)
@@ -809,41 +867,187 @@ check("upload carries bearer", (uploads[1].opts.headers or {})["Authorization"] 
 check("alt text rides description field", uploads[1].opts.fields.description == "a cat")
 check("no alt text -> no description", uploads[2].opts.fields.description == nil)
 check("file part path", uploads[1].opts.files[1].path == "/data/media/ab/cd/abcd.png")
-check("file part mime", uploads[2].opts.files[1].mime == "video/mp4")
+check("file part mime", uploads[2].opts.files[1].mime == "image/jpeg")
 check("media_ids on posted status", #send_posts == 1, tostring(#send_posts))
-local send_body = json.decode(send_posts[1].body)
-check("posted both ids", #send_body.media_ids == 2
-    and send_body.media_ids[1] == "5001" and send_body.media_ids[2] == "5002",
-    send_posts[1].body)
+local send_body = (send_posts[1] and json.decode(send_posts[1].body)) or {}
+local posted_ids = send_body.media_ids or {}
+check("posted both ids", #posted_ids == 2
+    and posted_ids[1] == "5001" and posted_ids[2] == "5002",
+    send_posts[1] and send_posts[1].body)
 check("text rides status", send_body.status == "two cats, one toot")
 check("visibility default public", send_body.visibility == "public")
 check("post id surfaced", r.post_id ~= nil, tostring(r.url))
+check("ready media is polled once (its JSON has no status field)",
+    media_seen[1] == 1 and media_seen[2] == 1,
+    tostring(media_seen[1]) .. "/" .. tostring(media_seen[2]) .. " polls")
+check("no sleep when the first poll is ready", sleep_calls == 0, tostring(sleep_calls))
+
+-- deferred processing (video, GIFV, audio): the upload answers 202 and the
+-- poll answers 206 until the server has finished
+media_reset()
+media_plan[1] = {
+    upload = answer(202, attachment("5001", "video", nil)),
+    polls = { answer(206, attachment("5001", "video", nil)),
+              answer(206, attachment("5001", "video", nil)),
+              answer(200, attachment("5001", "video", "https://files.example/5001/original.mp4")) }
+}
+n_posts = #send_posts
+r = call("send_media", { text = "clip", _media_files = { { path = "/v.mp4", mime = "video/mp4" } } })
+check("a 202 upload is accepted", r.success == true, r.error)
+check("206 is polled until 200", media_seen[1] == 3, tostring(media_seen[1]))
+check("paced between polls (2 sleeps / 3 polls)", sleep_calls == 2, tostring(sleep_calls))
+check("the id comes from the 202 body", #send_posts == n_posts + 1
+    and ((json.decode(send_posts[#send_posts].body) or {}).media_ids or {})[1] == "5001",
+    send_posts[#send_posts] and send_posts[#send_posts].body)
+
+-- the server reports a processing failure as 422 with an error text
+media_reset()
+media_plan[1] = { polls = { answer(422, '{"error":"Error processing thumbnail for uploaded media"}') } }
+n_posts = #send_posts
+r = call("send_media", { _media_files = { { path = "/broken.png" } } })
+check("a 422 poll is a processing failure", r.success == false
+    and r.error:find("media processing failed", 1, true) ~= nil, r.error)
+check("the server's error text is carried", r.success == false
+    and r.error:find("Error processing thumbnail for uploaded media", 1, true) ~= nil, r.error)
+check("the failure names the poll status", r.success == false
+    and r.error:find("422", 1, true) ~= nil, r.error)
+check("a 422 poll is not retried", media_seen[1] == 1 and sleep_calls == 0,
+    tostring(media_seen[1]) .. " polls, " .. tostring(sleep_calls) .. " sleeps")
+check("nothing posted on a processing failure", #send_posts == n_posts, tostring(#send_posts))
+
+-- a poll the token may not make does not get better by polling
+media_reset()
+media_plan[1] = { polls = { answer(403, '{"error":"Your access token lacks the necessary scopes for this request"}') } }
+n_posts = #send_posts
+r = call("send_media", { _media_files = { { path = "/a.png" } } })
+check("a 403 poll fails loud", r.success == false
+    and r.error:find("403", 1, true) ~= nil and r.error:find("scopes", 1, true) ~= nil, r.error)
+check("a 403 poll is not retried", media_seen[1] == 1 and sleep_calls == 0,
+    tostring(media_seen[1]) .. " polls, " .. tostring(sleep_calls) .. " sleeps")
+check("nothing posted on a refused poll", #send_posts == n_posts, tostring(#send_posts))
+
+-- never processed: bounded and paced, and the error says what the server answered
+media_reset()
+media_plan[1] = {
+    upload = answer(202, attachment("5001", "video", nil)),
+    polls = { answer(206, attachment("5001", "video", nil)) }
+}
+n_posts = #send_posts
+r = call("send_media", { _media_files = { { path = "/slow.mp4" } } })
+check("unprocessed aborts", r.success == false and r.error:find("media not processed", 1, true) ~= nil, r.error)
+check("the abort names the last poll status (206)", r.success == false
+    and r.error:find("206", 1, true) ~= nil, r.error)
+check("the abort names file and id", r.success == false
+    and r.error:find("file 1", 1, true) ~= nil
+    and r.error:find("5001", 1, true) ~= nil, r.error)
+check("abort after the full budget (59 sleeps / 60 polls)", sleep_calls == 59 and media_seen[1] == 60,
+    tostring(sleep_calls) .. " sleeps, " .. tostring(media_seen[1]) .. " polls")
+check("the wait asked for is at least a minute (it used to be about nine seconds)",
+    sleep_total_ms() >= 60000, tostring(sleep_total_ms()) .. " ms")
+check("no single sleep beyond the kernel's 10 s cap", sleep_longest_ms() <= 10000,
+    tostring(sleep_longest_ms()) .. " ms")
+check("abort posts nothing", #send_posts == n_posts, tostring(#send_posts))
+
+-- a transient poll error is retried within the budget
+media_reset()
+media_plan[1] = { polls = { answer(502, "Bad Gateway"), answer(200, ready_image("5001")) } }
+r = call("send_media", { _media_files = { { path = "/c.png" } } })
+check("a 502 poll is retried", r.success == true, r.error)
+check("502 then 200: 2 polls, 1 sleep", media_seen[1] == 2 and sleep_calls == 1,
+    tostring(media_seen[1]) .. " polls, " .. tostring(sleep_calls) .. " sleeps")
+
+-- a poll that gets no answer at all (transport) is retried the same way
+local NO_ANSWER = { status = 0, headers = {}, body = "", error = "connection reset by peer" }
+media_reset()
+media_plan[1] = { polls = { NO_ANSWER, answer(200, ready_image("5001")) } }
+r = call("send_media", { _media_files = { { path = "/flaky.png" } } })
+check("a poll with no answer is retried", r.success == true, r.error)
+check("no answer then 200: 2 polls, 1 sleep", media_seen[1] == 2 and sleep_calls == 1,
+    tostring(media_seen[1]) .. " polls, " .. tostring(sleep_calls) .. " sleeps")
+media_reset()
+media_plan[1] = { polls = { NO_ANSWER } }   -- never an answer
+n_posts = #send_posts
+r = call("send_media", { _media_files = { { path = "/down.png" } } })
+check("no answer at all aborts within the budget", r.success == false and media_seen[1] == 60,
+    tostring(media_seen[1]) .. " polls")
+check("that abort carries the transport error", r.success == false
+    and r.error:find("connection reset by peer", 1, true) ~= nil, r.error)
+check("nothing posted when no answer ever came", #send_posts == n_posts, tostring(#send_posts))
+
+-- an active rate-limit backoff: nothing leaves. (Two days ahead, so it reads
+-- as active whatever the test machine's clock and zone are.)
+media_reset()
+config_store[BACKOFF_KEY] = os.date("!%Y-%m-%dT%H:%M:%SZ", os.time() + 172800)
+n_posts = #send_posts
+r = call("send_media", { _media_files = { { path = "/d.png" } } })
+check("a backoff aborts without posting", r.success == false and #send_posts == n_posts, r.error)
+check("the abort names the backoff", r.success == false
+    and r.error:find("rate limited", 1, true) ~= nil, r.error)
+check("nothing uploaded during a backoff", #uploads == 0, tostring(#uploads))
+check("no poll request leaves during a backoff", media_seen[1] == nil, tostring(media_seen[1]))
+
+-- a 429 during the wait: the adapter has saved its backoff, so the wait
+-- stops at once and says so
+media_reset()
+media_plan[1] = { polls = { answer(429, '{"error":"Too many requests"}') } }
+n_posts = #send_posts
+r = call("send_media", { _media_files = { { path = "/busy.png" } } })
+check("a 429 poll aborts at once", r.success == false and media_seen[1] == 1 and sleep_calls == 0,
+    tostring(media_seen[1]) .. " polls, " .. tostring(sleep_calls) .. " sleeps")
+check("the abort names the rate limit and its status", r.success == false
+    and r.error:find("rate limited", 1, true) ~= nil
+    and r.error:find("429", 1, true) ~= nil, r.error)
+check("nothing posted after a 429 poll", #send_posts == n_posts, tostring(#send_posts))
+
+-- a server that does send a `status` field is still understood
+media_reset()
+media_plan[1] = { polls = { answer(200, { id = "5001", status = "failed" }) } }
+n_posts = #send_posts
+r = call("send_media", { _media_files = { { path = "/e.png" } } })
+check("a legacy status=failed is a processing failure", r.success == false
+    and r.error:find("media processing failed", 1, true) ~= nil, r.error)
+check("nothing posted on a legacy failure", #send_posts == n_posts, tostring(#send_posts))
+media_reset()
+media_plan[1] = { polls = { answer(200, { id = "5001", status = "processing" }) } }
+r = call("send_media", { _media_files = { { path = "/g.png" } } })
+check("a legacy status=processing is still waited for", r.success == false
+    and r.error:find("media not processed", 1, true) ~= nil and media_seen[1] == 60,
+    tostring(media_seen[1]) .. " polls")
+media_reset()
+media_plan[1] = { polls = { answer(200, { id = "5001", status = "processed" }) } }
+r = call("send_media", { _media_files = { { path = "/f.png" } } })
+check("a legacy status=processed is ready", r.success == true, r.error)
 
 -- limit: 5 files rejected before any upload
-uploads = {}
+media_reset()
 r = call("send_media", { _media_files = { {}, {}, {}, {}, {} } })
 check("5 files rejected", r.success == false and r.error:find("too many attachments") ~= nil, r.error)
 check("nothing uploaded on limit reject", #uploads == 0)
 
 -- upload failure: loud, per-file position
-uploads = {}
-mock_upload_responder = function(n)
-    if n == 2 then return { status = 422, body = '{"error":"file too large"}', headers = {} } end
-    return { status = 200, body = json.encode({ id = "5001" }), headers = {} }
-end
+media_reset()
+media_plan[2] = { upload = answer(422, '{"error":"file too large"}') }
 r = call("send_media", { _media_files = { { path = "/x.png" }, { path = "/y.png" } } })
 check("upload failure loud", r.success == false and r.error:find("media upload failed %(422%)") ~= nil, r.error)
-check("failure names file position", r.error:find("file 2/2") ~= nil, r.error)
-mock_upload_responder = nil
+check("failure names file position", r.success == false and r.error:find("file 2/2") ~= nil, r.error)
+check("no poll after a failed upload", media_seen[1] == nil, tostring(media_seen[1]))
 
--- stuck processing: bounded polls, no partial post
-uploads = {}
-media_poll_status = "processing"
-r = call("send_media", { _media_files = { { path = "/z.png" } } })
-check("unprocessed aborts", r.success == false and r.error:find("not processed after 10 polls") ~= nil, r.error)
-check("abort paced between polls (9 sleeps / 10 polls)", sleep_calls == 9, tostring(sleep_calls))
-check("abort posts nothing", #send_posts == 1, tostring(#send_posts))
-media_poll_status = "processed"
+-- a 2xx upload without an id has nothing to poll
+media_reset()
+media_plan[1] = { upload = answer(202, "{}") }
+r = call("send_media", { _media_files = { { path = "/noid.png" } } })
+check("an upload without an id is loud", r.success == false and r.error:find("no id", 1, true) ~= nil, r.error)
+
+-- a later file failing in the poll leaves no partial status either
+media_reset()
+media_plan[2] = { polls = { answer(422, '{"error":"Error processing thumbnail for uploaded media"}') } }
+n_posts = #send_posts
+r = call("send_media", { _media_files = { { path = "/ok.png" }, { path = "/bad.png" } } })
+check("a failure on file 2 names file 2", r.success == false
+    and r.error:find("file 2", 1, true) ~= nil, r.error)
+check("file 1 was polled first", media_seen[1] == 1 and media_seen[2] == 1,
+    tostring(media_seen[1]) .. "/" .. tostring(media_seen[2]) .. " polls")
+check("no partial status when a later file fails", #send_posts == n_posts, tostring(#send_posts))
 
 -- ---------------------------------------------------------------------------
 print("== plain-text wire (#351) ==")
