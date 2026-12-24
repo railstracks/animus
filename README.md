@@ -18,26 +18,30 @@ Animus is a **C++ agent framework** — a modular, efficient runtime for AI agen
 - **Secure**: Default-deny tool sandboxing, SSRF protection, TLS verification, per-agent permissions, two-tier HTTP authentication with rate limiting.
 - **Multi-tenant**: Multiple agents on a single substrate — each with their own config, memory, tools, sessions.
 - **Federated**: Multi-master configuration replication across verified nodes — a scratch node rebuilds its entire configuration from peers.
-- **Communicative**: 12 channel adapters (IRC, Telegram, Discord, Slack, WhatsApp, Email, VK, Bluesky, Mastodon, Twitter, Nextcloud Talk, Moltbook) with unified routing and session dispatch.
+- **Communicative**: 13 channel adapters (IRC, Telegram, Discord, Slack, WhatsApp, Email, VK, Bluesky, Mastodon, Twitter, Nextcloud Talk, Moltbook, Nextcloud Talk calls) with unified routing and session dispatch.
 - **Extensible**: Lua 5.4 scripting runtime for custom tools and behaviors. Register scripts at runtime from the admin UI.
 - **Provider-agnostic**: 11 LLM providers with runtime capability detection. The model is the vessel, not the identity.
 - **Embedded admin UI**: Vue 3 + Vuetify SPA baked into the binary. No separate frontend deployment.
 
 ## Current Status
 
-**v0.4.8** — Active development. Core kernel, admin server, LLM pipeline, tool system, **API packages**, **verified-node federation** (multi-master config replication, **encrypted secrets** via node identity + epoch envelopes), **secrets vault**, egress control, multi-tenant architecture, channel system, Lua scripting, memory system (hardened by the v0.4.7 audit arc: full-row mutation audit trail, durable retirement semantics), social adapters (deepened by the v0.4.8 media arc: inbound/outbound media, formatting renderers, describe engine), **attribution** (author metadata across channels and sessions), authentication, scheduled tasks, external nodes, agent export/import, and diffusion are all operational.
+**v0.5.0** — Active development. Core kernel, admin server, LLM pipeline, tool system, **API packages**, **verified-node federation** (multi-master config replication, **encrypted secrets** via node identity + epoch envelopes), **secrets vault**, egress control, multi-tenant architecture, channel system, Lua scripting, memory system (hardened by the v0.4.7 audit arc: full-row mutation audit trail, durable retirement semantics), social adapters (deepened by the v0.4.8 media arc: inbound/outbound media, formatting renderers, describe engine), **attribution** (author metadata across channels and sessions), authentication, scheduled tasks, external nodes, agent export/import, and diffusion are all operational. New in v0.5.0: **live Talk calls** (Tier 1 — WebRTC signaling, join policies, audio in and out, voice from the seat), **Talk voice notes** (STT inbound, TTS voice notes out), **Active mode** (per-agent autonomous loop), the **tool-call sanitizer** (persist gate, replay repair), and the **cortex I2C stub** (device registry, reading frame).
 
 | Area | Status |
 |------|--------|
 | Kernel + session management | ✅ Production-ready |
 | LLM providers (11) | ✅ Live |
 | Chain execution (streaming) | ✅ Live |
-| Tool system (27 tools) | ✅ Live |
+| Tool system (30 tools) | ✅ Live |
 | API packages (manifest v1: Lua actions, connections, state, egress allowlist) | ✅ Live |
 | Egress control + owner-approval gate (deny-by-default, content-bound approvals) | ✅ Live |
 | Animus Registry integration (browse, fetch, re-hash, loud-reject on mismatch) | ✅ Live |
 | Multi-tenant (agent CRUD, per-agent config) | ✅ Complete |
-| Channel architecture (12 adapters) | ✅ Live |
+| Channel architecture (13 adapters) | ✅ Live |
+| Live calls (Nextcloud Talk: signaling, join policies, audio in/out, voice from the seat) | ✅ Live |
+| Talk voice notes (inbound STT, outbound TTS voice notes) | ✅ Live |
+| Active mode (per-agent autonomous loop, admin switch + first-use warning) | ✅ Live |
+| Cortex sensor bus (I2C stub slice: device registry, reading frame, read tool) | 🚧 Stub |
 | Lua scripting (sandboxed runtime, tool bridge, admin CRUD, ctx.crypto primitives) | ✅ Live |
 | Memory layers (configurable temporal model) | ✅ Live |
 | Consolidation pipeline (intake + review + perspectives) | ✅ Live |
@@ -147,7 +151,9 @@ REST API: `GET/POST/PATCH/DELETE /api/v1/channels/{name}` with enable/disable en
 ### LLM Providers
 OpenAI, OpenAI-Codex (OAuth), Z.ai, Z.ai Coder, Alibaba (Qwen), Ollama (local + cloud), Cohere, Mistral, DeepSeek, OpenRouter, and any OpenAI-compatible endpoint. Shared OpenAI-compatible HTTP client; Cohere has its own implementation. Runtime capability detection (tools, reasoning, streaming, vision). Per-provider concurrency throttling.
 
-### Tools (26)
+### Tools (30)
+
+30 kernel-registered tools; social actions and user-defined tools arrive through the Lua plugin surface.
 
 | Tool | Description |
 |------|-------------|
@@ -175,6 +181,11 @@ OpenAI, OpenAI-Codex (OAuth), Z.ai, Z.ai Coder, Alibaba (Qwen), Ollama (local + 
 | **channels** | Channel administration via tool interface |
 | **calculator** | Mathematical expression evaluation |
 | **dice** | Dice rolling (RPG-style notation) |
+| **agenda** | Calendar and agenda events per agent (create, list, update, delete, complete, view; private to the agent) |
+| **api** | API-package commands — management verbs (package, command, connection, files, download, upload, enable, disable, status) plus `api <package> <command...>` invocations |
+| **cortex** | Hardware sensor bus via the cortex device registry (list devices, read latest readings with staleness) — I2C stub slice |
+| **describe** | Image understanding — describe_image(ref, prompt?), cache-first (sha256 + prompt hash), loud-fail without cloud config |
+| **email** | Email via AgentMail — inboxes, threads, messages, attachments, search, send, reply, forward, drafts |
 | **Lua tools** | User-defined via embedded Lua 5.4 runtime |
 | **tools** | Tool introspection and management |
 
@@ -462,7 +473,7 @@ The migration tool reads all tables from SQLite and inserts them into PostgreSQL
 cd build && ctest --output-on-failure
 ```
 
-**Test suite: 58 targets, 61 ctest cases — all green.** Coverage spans the kernel core (jobs, sessions, modules), admin server (routes, auth, observation administration, agent deletion cleanup), the memory family (store, search, consolidation, ontology, layer seeding, active memory, concurrency), channels and social (manager, context, helpers, IRC interface, reply resolution), tools (file, dispatch, social, media output, describe, describe-tool), the media stack (vault, VLM engines local + cloud, email attachments), Lua runtime and API packages (sandbox, runtime, registry client), federation (peer sync, outbox, node ids, node manager, node identity, key envelopes), and infrastructure (migration, secrets vault, scheduler, connection supervisor, healer, embedding sweep, signal protocol, crypto utils, database config, datastore concurrency).
+**Test suite: 74 targets, 79 ctest cases — all green.** Coverage spans the kernel core (jobs, sessions, modules, active loop), admin server (routes, auth, observation administration, agent deletion cleanup), the memory family (store, search, consolidation, ontology, layer seeding, active memory, concurrency), channels, social and calls (manager, context, helpers, IRC interface, reply resolution, signaling client, call adapter + join, call deps, Talk notices), tools (file, dispatch, social, media output, describe, describe-tool, cortex, sanitizer), the media stack (vault, VLM engines local + cloud, email attachments), Lua runtime and API packages (sandbox, runtime, registry client), federation (peer sync, outbox, node ids, node manager, node identity, key envelopes), and infrastructure (migration, secrets vault, scheduler, connection supervisor, healer, embedding sweep, signal protocol, crypto utils, database config, datastore concurrency).
 
 ## Project Structure
 
