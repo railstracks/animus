@@ -1231,7 +1231,25 @@ end
 -- Registration
 -- ---------------------------------------------------------------------------
 
---- #159: send_media — upload → poll processed → post with media_ids.
+-- Waiting for Mastodon to finish processing an upload (#405). Mastodon
+-- signals readiness with the poll's HTTP status, not with a field of its
+-- JSON: POST /api/v2/media answers 202 when it defers processing (video,
+-- GIFV, audio) and 200 otherwise; GET /api/v1/media/<id> answers 206 until
+-- processing is complete, 200 once it is, and 422 when it failed (the same
+-- at v4.1.0 through v5.0.0). Deferred processing can outlast the old nine
+-- seconds by far. The kernel caps one animus.sleep at 10 s.
+local MEDIA_POLLS = 60               -- polls per upload before the wait is given up
+local MEDIA_POLL_INTERVAL_MS = 2000  -- between polls; about two minutes in all
+
+--- Every send_media failure after an upload names the file, its upload id
+-- and the cause, and says that nothing was posted.
+local function media_fail(i, count, id, cause)
+    return { success = false, error = "media " .. cause .. " (file " .. tostring(i)
+        .. "/" .. tostring(count) .. ", id " .. tostring(id)
+        .. ") — post aborted, no partial status" }
+end
+
+--- #159: send_media — upload → wait for processing → post with media_ids.
 -- Two-phase platform. The kernel pre-resolves files[] into _media_files
 -- descriptors ({path, filename, mime, alt_text}) and bytes ride the kernel
 -- upload seam (animus.http_upload) — never through Lua strings.
@@ -1259,6 +1277,16 @@ local function do_send_media(args)
     if not token then return { success = false, error = terr } end
     local base = get_instance_url(platform_id)
 
+    -- The upload seam sits outside auth_get/auth_post, so it has no backoff
+    -- gate of its own. No poll could leave during a backoff; do not upload
+    -- into a failure that is already certain.
+    local wait = load_backoff(platform_id)
+    if wait > 0 then
+        return { success = false, error = "send_media aborted before uploading: "
+            .. "rate limited earlier — in backoff for " .. tostring(wait)
+            .. "s (nothing uploaded, nothing posted)" }
+    end
+
     -- Phase 1: upload each file (v2 media endpoint)
     local ids = {}
     for i, f in ipairs(media) do
@@ -1283,7 +1311,9 @@ local function do_send_media(args)
                 }
             }
         })
-        if resp.status ~= 200 then
+        -- 202: the server deferred processing (video, GIFV, audio). The id
+        -- is in the body either way.
+        if resp.status ~= 200 and resp.status ~= 202 then
             return {
                 success = false,
                 error = "media upload failed (" .. tostring(resp.status) .. ") on file "
@@ -1299,28 +1329,52 @@ local function do_send_media(args)
         ids[#ids + 1] = tostring(uploaded.id)
     end
 
-    -- Phase 2: poll until each upload is processed (transcode, thumbnails)
+    -- Phase 2: wait until each upload is processed (thumbnails, transcode).
+    -- Readiness is the poll's HTTP status (#405). A `status` field is read
+    -- too, for a server that sends one; Mastodon's JSON has none.
     for i, id in ipairs(ids) do
-        local attempts = 0
+        local attempts, last = 0, "none"
         while true do
             local resp = auth_get(platform_id, "/api/v1/media/" .. id)
-            if resp.status == 200 then
+            local code = resp.status
+            local excerpt = truncate(tostring(resp.body or resp.error or ""), 300)
+            if code == 200 then
                 local pok, m = pcall(json.decode, resp.body)
-                if pok and type(m) == "table" then
-                    if m.status == "processed" then break end
-                    if m.status == "failed" then
-                        return { success = false, error = "media processing failed (file "
-                            .. tostring(i) .. ", id " .. id .. ")" }
-                    end
+                local state = (pok and type(m) == "table") and m.status or nil
+                if state == "failed" then
+                    return media_fail(i, #ids, id,
+                        "processing failed — the server reported status=failed")
+                elseif state == nil or state == "processed" then
+                    break
                 end
+                last = "200, status=" .. tostring(state)
+            elseif code == 422 then
+                return media_fail(i, #ids, id,
+                    "processing failed — the server answered 422: " .. excerpt)
+            elseif code == 429 or code == 503 then
+                -- auth_get has saved the backoff; no poll could leave now
+                return media_fail(i, #ids, id, "poll rate limited (" .. tostring(code)
+                    .. ") — backing off for " .. tostring(load_backoff(platform_id)) .. "s")
+            elseif code == 206 or code == 202 then
+                -- still processing; Mastodon answers 206 here
+                last = tostring(code) .. " (still processing)"
+            elseif code == 0 then
+                -- no answer reached the adapter; the reason is in resp.error
+                last = "no answer (" .. truncate(tostring(resp.error or resp.body or ""), 200) .. ")"
+            elseif code < 500 then
+                -- a refusal that polling cannot improve (401, 403, 404, ...)
+                return media_fail(i, #ids, id,
+                    "poll failed (" .. tostring(code) .. "): " .. excerpt)
+            else
+                -- a 5xx is the server's own error and may clear; poll again
+                last = tostring(code)
             end
             attempts = attempts + 1
-            if attempts >= 10 then
-                return { success = false, error = "media not processed after "
-                    .. tostring(attempts) .. " polls (file " .. tostring(i)
-                    .. ", id " .. id .. ") — post aborted, no partial status" }
+            if attempts >= MEDIA_POLLS then
+                return media_fail(i, #ids, id, "not processed after " .. tostring(attempts)
+                    .. " polls; the server's last answer was " .. last)
             end
-            animus.sleep(1000)
+            animus.sleep(MEDIA_POLL_INTERVAL_MS)
         end
     end
 
