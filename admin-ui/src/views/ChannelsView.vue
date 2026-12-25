@@ -131,6 +131,11 @@ const formData = ref({
   // Mattermost fields
   mattermost_access_token: '',
   mattermost_server_url: '',
+  mattermost_poll_interval: '',
+  mattermost_listen_channels: '',
+  // On unless switched off, which is also the kernel's default for both
+  mattermost_respond_to_dm: true,
+  mattermost_respond_to_mentions: true,
   // Email (AgentMail) fields
   email_api_key: '',
   email_inbox_id: '',
@@ -250,6 +255,10 @@ function resetForm(): void {
     mastodon_poll_interval: '',
     mattermost_access_token: '',
     mattermost_server_url: '',
+    mattermost_poll_interval: '',
+    mattermost_listen_channels: '',
+    mattermost_respond_to_dm: true,
+    mattermost_respond_to_mentions: true,
     // Email (AgentMail) fields
     email_api_key: '',
     email_inbox_id: '',
@@ -389,6 +398,29 @@ function watchTokensToText(stored: unknown): string {
     : '';
 }
 
+// A default-on switch as the kernel reads it (ChannelManager, GetSwitchDefaultTrue):
+// only an explicit negative turns it off; unset, null and anything else keep the
+// default. Reading back with the kernel's own rule means opening a row and saving
+// it never flips a switch the kernel treats as on.
+function switchIsOn(value: unknown): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  if (typeof value === 'string') {
+    return !['false', '0', 'no', 'off'].includes(value.toLowerCase());
+  }
+  return true;
+}
+
+// listen_channels as the form shows it: one channel per line. It is stored as a
+// comma-separated string, the only form the kernel reads; a JSON list would be
+// ignored there, so it is shown too, and saving puts it into the read form.
+function listenListText(value: unknown): string {
+  const items = typeof value === 'string'
+    ? value.split(',')
+    : Array.isArray(value) ? value.filter((s): s is string => typeof s === 'string') : [];
+  return items.map((s) => s.trim()).filter(Boolean).join('\n');
+}
+
 // The update route keeps every stored key a request leaves out (#367), so a
 // field the user emptied is sent as null to clear it. A secret left blank is
 // left out instead, which keeps the stored secret.
@@ -446,6 +478,19 @@ function buildConfig(): Record<string, unknown> {
     if (formData.value.mattermost_access_token.trim()) {
       cfg.access_token = formData.value.mattermost_access_token.trim();
     }
+    // Below 15, or not a number: sent as null, which clears a stored value, so the
+    // kernel falls back to its own interval (the Mastodon field's rule)
+    const poll = Number(formData.value.mattermost_poll_interval);
+    cfg.poll_interval = poll && poll >= 15 ? poll : null;
+    // One channel per line or comma-separated, repeated names kept once. A
+    // string, never a list: the kernel reads listen_channels as a string.
+    // Empty goes out as null, which clears a stored value.
+    const listen = [...new Set(formData.value.mattermost_listen_channels.split(/[\n,]+/).map((s: string) => s.trim()).filter(Boolean))];
+    cfg.listen_channels = listen.length ? listen.join(', ') : null;
+    // Saved as strings, like the Discord switches of the same names; the kernel
+    // reads either JSON form
+    cfg.respond_to_dm = String(formData.value.mattermost_respond_to_dm);
+    cfg.respond_to_mentions = String(formData.value.mattermost_respond_to_mentions);
     return cfg;
   }
   if (type === 'email') {
@@ -617,6 +662,10 @@ function openEdit(item: ChannelInfo): void {
   } else if (type === 'mattermost') {
     formData.value.mattermost_access_token = ''; // Never prefill tokens
     formData.value.mattermost_server_url = String(cfg.server_url ?? '');
+    formData.value.mattermost_poll_interval = cfg.poll_interval ? String(cfg.poll_interval) : '';
+    formData.value.mattermost_listen_channels = listenListText(cfg.listen_channels);
+    formData.value.mattermost_respond_to_dm = switchIsOn(cfg.respond_to_dm);
+    formData.value.mattermost_respond_to_mentions = switchIsOn(cfg.respond_to_mentions);
     formData.value.agent_id = String(cfg.agent_id ?? '');
   } else if (type === 'email') {
     formData.value.email_api_key = '';
@@ -1091,6 +1140,22 @@ onMounted(async () => {
                 :label="t('channels.form.mattermost.accessToken')"
                 :hint="isNew ? '' : t('channels.form.mattermost.accessTokenHint')"
                 :type="isNew ? 'text' : 'password'"
+                density="comfortable"
+                class="mb-2"
+              />
+              <!-- What the kernel's poll loop answers. Its "mentions" gate also covers @channel,
+                   @here and @all and replies in threads the account started; the list adds channels
+                   that are answered whatever the two switches say. The list is free text, read on
+                   every poll: an entry the adapter cannot match to exactly one channel (unknown,
+                   or one name in several teams) fails the whole poll cycle, so the row backs off,
+                   up to 300 s between polls, direct messages and mentions included. -->
+              <v-checkbox v-model="formData.mattermost_respond_to_dm" :label="t('channels.form.mattermost.respondToDm')" density="comfortable" hide-details class="mb-1" />
+              <v-checkbox v-model="formData.mattermost_respond_to_mentions" :label="t('channels.form.mattermost.respondToMentions')" density="comfortable" hide-details class="mb-1" />
+              <v-textarea v-model="formData.mattermost_listen_channels" :label="t('channels.form.mattermost.respondToChannels')" :hint="t('channels.form.mattermost.respondToChannelsHint')" density="comfortable" rows="3" class="mb-2" />
+              <v-text-field
+                v-model="formData.mattermost_poll_interval"
+                :label="t('channels.form.mattermost.pollInterval')"
+                hint="min 15"
                 density="comfortable"
                 class="mb-2"
               />

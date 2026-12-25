@@ -79,7 +79,12 @@ export const channels = {
       mattermost: {
         accessToken: 'Zugriffstoken',
         accessTokenHint: 'Leer lassen, um den aktuellen Token zu behalten',
-        serverUrl: 'Server-URL'
+        serverUrl: 'Server-URL',
+        pollInterval: 'Abfrageintervall (Sekunden)',
+        respondToDm: 'Reagieren Sie auf Direktnachrichten',
+        respondToMentions: 'Reagieren Sie auf Erwähnungen',
+        respondToChannels: 'Auf jede Nachricht in verfolgten Kanälen antworten',
+        respondToChannelsHint: 'Kanalnamen oder IDs, eine pro Zeile. IDs bevorzugen: Ein Eintrag, der nicht genau einem Kanal entspricht, lässt dieses Konto langsamer antworten, auch bei Direktnachrichten. Leer lassen, um nur auf Direktnachrichten und Erwähnungen zu antworten.'
       },
       email: {
         apiKey: 'AgentMail-API-Schlüssel',

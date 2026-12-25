@@ -79,7 +79,12 @@ export const channels = {
       mattermost: {
         accessToken: '访问令牌',
         accessTokenHint: '留空以保留当前令牌',
-        serverUrl: '服务器 URL'
+        serverUrl: '服务器 URL',
+        pollInterval: '轮询间隔（秒）',
+        respondToDm: '回复直接消息',
+        respondToMentions: '回应提及',
+        respondToChannels: '回复跟踪频道中的任何消息',
+        respondToChannelsHint: '频道名称或 ID，每行一个。建议使用 ID：如有条目不能恰好匹配一个频道，此账号的回复会变慢，直接消息也不例外。留空表示仅回复直接消息和提及。'
       },
       email: {
         apiKey: 'AgentMail API 密钥',
