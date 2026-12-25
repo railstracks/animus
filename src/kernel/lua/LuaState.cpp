@@ -1163,15 +1163,96 @@ LuaState::~LuaState() {
     m_allocCtx = nullptr;
 }
 
-std::string LuaState::Eval(const std::string& script, const std::string& agentId) {
-    g_activeState = this;
-    m_coroutineMode = false;
+// ============================================================================
+// #415: the kernel side of the social poll seam (declared in LuaState.h)
+// ============================================================================
 
-    // Set instruction count hook for timeout
+std::mutex& LuaStatesMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::optional<ToolResult> PollSocialPlugin(
+    const std::unordered_map<std::string, std::unique_ptr<LuaState>>& luaStates,
+    const std::string& agentId,
+    const std::string& type,
+    const std::string& name,
+    const std::string& channelId,
+    std::string* why) {
+    auto none = [why](const std::string& reason) -> std::optional<ToolResult> {
+        if (why) *why = reason;
+        return std::nullopt;
+    };
+
+    // The registry lock covers the lookup alone. The call that follows runs
+    // under the VM lock and does not hold this one.
+    LuaState* found = nullptr;
+    {
+        std::lock_guard<std::mutex> registry(LuaStatesMutex());
+        auto it = luaStates.find(agentId);
+        if (it != luaStates.end()) found = it->second.get();
+    }
+    if (!found) {
+        return none("agent '" + agentId + "' has no Lua state, so nothing of "
+                    "'" + type + "' is registered for it");
+    }
+    LuaState& lua = *found;
+
+    // The VM lock covers the plugin registry too (see LuaState::VmMutex):
+    // a registration cannot land while the plugin is looked up. It is held
+    // across the call, which takes it again on the way in — recursive.
+    std::lock_guard<std::recursive_mutex> vm(lua.VmMutex());
+    const LuaPluginInfo* plugin = lua.FindPlugin(type, "social");
+    if (!plugin) {
+        return none("agent '" + agentId + "' has no social plugin of type '" + type + "'");
+    }
+    if (!plugin->handler) {
+        return none("the social plugin '" + type + "' of agent '" + agentId
+                    + "' has no handler");
+    }
+    if (plugin->actionSchemas.count("poll") == 0) {
+        return none("the adapter '" + type + "' offers no poll action");
+    }
+
+    Json::Value args(Json::objectValue);
+    args["action"] = "poll";
+    args["platform_id"] = type + ":" + name;
+    if (!channelId.empty()) args["channel_id"] = channelId;
+
+    ToolCall call;
+    call.id = "poll-" + type + ":" + name + "-" + std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    call.arguments = JsonToString(args);
+    return plugin->handler->Execute(call);
+}
+
+void LuaState::ArmInstructionLimit() {
+    // Lua's count hook is a PERIOD, not a one-shot budget: luaG_traceexec
+    // resets the count before it calls the hook (ldebug.c, Lua 5.4.8), and
+    // the count runs down across EVERYTHING executed on this lua_State
+    // since the hook was last armed. InstructionHook raises when the hook
+    // fires, so an entry point that does not arm the hook inherits whatever
+    // is left of the budget an earlier call armed: one call in every
+    // `instructionLimit` instructions then dies with "execution limit
+    // exceeded", whichever call that is. (Before #415 the constructor and
+    // Eval armed it, so every handler call ran on whatever count the calls
+    // before it had left.) An entry point arms it here for itself, so a
+    // call is limited by the instructions it runs. EvalCoroutine is not
+    // among them: a coroutine is a Lua thread of its own, with a hook and
+    // a count of its own that it sets on every call.
     if (m_config.instructionLimit > 0) {
         lua_sethook(m_L, InstructionHook, LUA_MASKCOUNT,
                     static_cast<int>(m_config.instructionLimit));
     }
+}
+
+std::string LuaState::Eval(const std::string& script, const std::string& agentId) {
+    // Whole call under the VM lock (#415): see VmMutex().
+    std::lock_guard<std::recursive_mutex> vmLock(m_vmMutex);
+    g_activeState = this;
+    m_coroutineMode = false;
+
+    ArmInstructionLimit();
 
     int status = luaL_loadstring(m_L, script.c_str());
     if (status != LUA_OK) {
@@ -1206,6 +1287,9 @@ std::string LuaState::Eval(const std::string& script, const std::string& agentId
 std::string LuaState::EvalCoroutine(const std::string& script,
                                       const std::string& agentId,
                                       ToolCallCallback onToolCall) {
+    // Whole call under the VM lock (#415), the yields included: the tool
+    // calls it yields run on this thread, and may come back in here.
+    std::lock_guard<std::recursive_mutex> vmLock(m_vmMutex);
     g_activeState = this;
     m_coroutineMode = true;
 
