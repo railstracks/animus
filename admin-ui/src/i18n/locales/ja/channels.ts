@@ -74,6 +74,11 @@ export const channels = {
         instanceUrl: 'インスタンスURL',
         pollInterval: 'ポーリング間隔（秒）'
       },
+      mattermost: {
+        accessToken: 'アクセストークン',
+        accessTokenHint: '空欄のままにすると現在のトークンが保持されます',
+        serverUrl: 'サーバーURL'
+      },
       email: {
         apiKey: 'AgentMail API キー',
         apiKeyHint: '現在のキーを保持するには空のままにしておきます',

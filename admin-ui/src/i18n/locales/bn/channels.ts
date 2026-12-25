@@ -74,6 +74,11 @@ export const channels = {
         instanceUrl: 'ইনস্ট্যান্স URL',
         pollInterval: 'পোল ব্যবধান (সেকেন্ড)'
       },
+      mattermost: {
+        accessToken: 'অ্যাক্সেস টোকেন',
+        accessTokenHint: 'বর্তমান টোকেন রাখতে খালি রাখুন',
+        serverUrl: 'সার্ভার URL'
+      },
       email: {
         apiKey: 'AgentMail API কী',
         apiKeyHint: 'বর্তমান কী রাখতে খালি ছেড়ে দিন',

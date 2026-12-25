@@ -74,6 +74,11 @@ export const channels = {
         instanceUrl: 'Örnek URL',
         pollInterval: 'Yoklama Aralığı (saniye)'
       },
+      mattermost: {
+        accessToken: 'Erişim Belirteci',
+        accessTokenHint: 'Mevcut belirteci korumak için boş bırakın',
+        serverUrl: 'Sunucu URL\'si'
+      },
       email: {
         apiKey: 'AgentMail API Anahtarı',
         apiKeyHint: 'Mevcut anahtarı korumak için boş bırakın',

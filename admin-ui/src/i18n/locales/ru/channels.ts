@@ -74,6 +74,11 @@ export const channels = {
         instanceUrl: 'URL инстанса',
         pollInterval: 'Интервал опроса (секунды)'
       },
+      mattermost: {
+        accessToken: 'Токен доступа',
+        accessTokenHint: 'Оставьте пустым, чтобы сохранить текущий токен',
+        serverUrl: 'URL-адрес сервера'
+      },
       email: {
         apiKey: 'API-ключ агента почты',
         apiKeyHint: 'Оставьте пустым, чтобы сохранить текущий ключ',

@@ -74,6 +74,11 @@ export const channels = {
         instanceUrl: 'URL của máy chủ',
         pollInterval: 'Khoảng thời gian truy vấn (giây)'
       },
+      mattermost: {
+        accessToken: 'Mã truy cập',
+        accessTokenHint: 'Để trống để giữ mã thông báo hiện tại',
+        serverUrl: 'URL máy chủ'
+      },
       email: {
         apiKey: 'Khóa API AgentMail',
         apiKeyHint: 'Để trống để giữ khóa hiện tại',

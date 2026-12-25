@@ -76,6 +76,11 @@ export const channels = {
         instanceUrl: '实例网址',
         pollInterval: '轮询间隔（秒）'
       },
+      mattermost: {
+        accessToken: '访问令牌',
+        accessTokenHint: '留空以保留当前令牌',
+        serverUrl: '服务器 URL'
+      },
       email: {
         apiKey: 'AgentMail API 密钥',
         apiKeyHint: '留空以保留当前密钥',

@@ -69,6 +69,7 @@ const channelTypes = [
   { title: 'VKontakte', value: 'vk' },
   { title: 'Bluesky', value: 'bluesky' },
   { title: 'Mastodon', value: 'mastodon' },
+  { title: 'Mattermost', value: 'mattermost' },
   { title: 'Email (AgentMail)', value: 'email' },
   { title: 'Twitter', value: 'twitter' },
   { title: 'Discord', value: 'discord' },
@@ -78,7 +79,7 @@ const channelTypes = [
   { title: 'Nextcloud Talk', value: 'nextcloud' },
 ] as const;
 
-type ChannelType = 'irc' | 'telegram' | 'vk' | 'bluesky' | 'mastodon' | 'email' | 'twitter' | 'discord' | 'slack' | 'whatsapp' | 'moltbook' | 'nextcloud';
+type ChannelType = 'irc' | 'telegram' | 'vk' | 'bluesky' | 'mastodon' | 'mattermost' | 'email' | 'twitter' | 'discord' | 'slack' | 'whatsapp' | 'moltbook' | 'nextcloud';
 
 // ---------------------------------------------------------------------------
 // Form data
@@ -127,6 +128,9 @@ const formData = ref({
   mastodon_access_token: '',
   mastodon_instance_url: '',
   mastodon_poll_interval: '',
+  // Mattermost fields
+  mattermost_access_token: '',
+  mattermost_server_url: '',
   // Email (AgentMail) fields
   email_api_key: '',
   email_inbox_id: '',
@@ -244,6 +248,8 @@ function resetForm(): void {
     mastodon_access_token: '',
     mastodon_instance_url: '',
     mastodon_poll_interval: '',
+    mattermost_access_token: '',
+    mattermost_server_url: '',
     // Email (AgentMail) fields
     email_api_key: '',
     email_inbox_id: '',
@@ -431,6 +437,17 @@ function buildConfig(): Record<string, unknown> {
     cfg.poll_interval = poll && poll >= 15 ? poll : null;
     return cfg;
   }
+  if (type === 'mattermost') {
+    cfg = {
+      server_url: formData.value.mattermost_server_url.trim(),
+      agent_id: formData.value.agent_id || '',
+    };
+    // Never overwrite an existing token with an empty string
+    if (formData.value.mattermost_access_token.trim()) {
+      cfg.access_token = formData.value.mattermost_access_token.trim();
+    }
+    return cfg;
+  }
   if (type === 'email') {
     cfg = {
       backend: 'agentmail',
@@ -596,6 +613,10 @@ function openEdit(item: ChannelInfo): void {
     formData.value.mastodon_access_token = ''; // Never prefill tokens
     formData.value.mastodon_instance_url = cfg.instance_url || '';
     formData.value.mastodon_poll_interval = cfg.poll_interval ? String(cfg.poll_interval) : '';
+    formData.value.agent_id = String(cfg.agent_id ?? '');
+  } else if (type === 'mattermost') {
+    formData.value.mattermost_access_token = ''; // Never prefill tokens
+    formData.value.mattermost_server_url = String(cfg.server_url ?? '');
     formData.value.agent_id = String(cfg.agent_id ?? '');
   } else if (type === 'email') {
     formData.value.email_api_key = '';
@@ -1050,6 +1071,26 @@ onMounted(async () => {
                 v-model="formData.mastodon_poll_interval"
                 :label="t('channels.form.mastodon.pollInterval')"
                 hint="min 15"
+                density="comfortable"
+                class="mb-2"
+              />
+            </template>
+
+            <!-- Mattermost fields -->
+            <template v-if="formData.type === 'mattermost'">
+              <v-select v-model="formData.agent_id" :items="agentItems" :label="t('channels.form.agent')" density="comfortable" class="mb-2" />
+              <v-text-field
+                v-model="formData.mattermost_server_url"
+                :label="t('channels.form.mattermost.serverUrl')"
+                hint="https://chat.example.com"
+                density="comfortable"
+                class="mb-2"
+              />
+              <v-text-field
+                v-model="formData.mattermost_access_token"
+                :label="t('channels.form.mattermost.accessToken')"
+                :hint="isNew ? '' : t('channels.form.mattermost.accessTokenHint')"
+                :type="isNew ? 'text' : 'password'"
                 density="comfortable"
                 class="mb-2"
               />

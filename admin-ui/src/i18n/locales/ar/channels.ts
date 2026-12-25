@@ -74,6 +74,11 @@ export const channels = {
         instanceUrl: 'رابط المثيل',
         pollInterval: 'فاصل الاستقصاء (ثوانٍ)'
       },
+      mattermost: {
+        accessToken: 'رمز الوصول',
+        accessTokenHint: 'اتركه فارغًا للاحتفاظ بالرمز الحالي',
+        serverUrl: 'عنوان URL للخادم'
+      },
       email: {
         apiKey: 'مفتاح واجهة برمجة تطبيقات AgentMail',
         apiKeyHint: 'اتركه فارغًا للاحتفاظ بالمفتاح الحالي',
