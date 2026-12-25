@@ -77,7 +77,12 @@ export const channels = {
       mattermost: {
         accessToken: '접근 토큰',
         accessTokenHint: '현재 토큰을 보존하려면 비워 두십시오',
-        serverUrl: '서버 URL'
+        serverUrl: '서버 URL',
+        pollInterval: '폴링 간격 (초)',
+        respondToDm: '다이렉트 메시지에 응답하기',
+        respondToMentions: '멘션에 응답',
+        respondToChannels: '추적 채널의 모든 메시지에 응답',
+        respondToChannelsHint: '채널 이름 또는 ID, 한 줄에 하나씩. ID를 권장합니다: 정확히 한 채널과 일치하지 않는 항목이 있으면 직접 메시지를 포함해 이 계정의 응답이 느려집니다. 직접 메시지와 멘션에만 응답하려면 비워 두십시오.'
       },
       email: {
         apiKey: 'AgentMail API 키',

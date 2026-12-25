@@ -77,7 +77,12 @@ export const channels = {
       mattermost: {
         accessToken: 'Mã truy cập',
         accessTokenHint: 'Để trống để giữ mã thông báo hiện tại',
-        serverUrl: 'URL máy chủ'
+        serverUrl: 'URL máy chủ',
+        pollInterval: 'Khoảng thời gian truy vấn (giây)',
+        respondToDm: 'Trả lời tin nhắn trực tiếp',
+        respondToMentions: 'Trả lời đề cập',
+        respondToChannels: 'Phản hồi mọi tin nhắn trong kênh theo dõi',
+        respondToChannelsHint: 'Tên kênh hoặc ID, mỗi dòng một mục. Nên dùng ID: một mục không khớp đúng một kênh sẽ khiến tài khoản này trả lời chậm hơn, kể cả tin nhắn trực tiếp. Để trống để chỉ trả lời tin nhắn trực tiếp và lượt đề cập.'
       },
       email: {
         apiKey: 'Khóa API AgentMail',

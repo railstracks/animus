@@ -77,7 +77,12 @@ export const channels = {
       mattermost: {
         accessToken: 'অ্যাক্সেস টোকেন',
         accessTokenHint: 'বর্তমান টোকেন রাখতে খালি রাখুন',
-        serverUrl: 'সার্ভার URL'
+        serverUrl: 'সার্ভার URL',
+        pollInterval: 'পোল ব্যবধান (সেকেন্ড)',
+        respondToDm: 'সরাসরি বার্তাগুলিতে সাড়া দিন',
+        respondToMentions: 'উল্লেখ উত্তর',
+        respondToChannels: 'ট্র্যাক করা চ্যানেলে যেকোনো বার্তার উত্তর দিন',
+        respondToChannelsHint: 'চ্যানেলের নাম বা আইডি, প্রতি লাইনে একটি। আইডি ব্যবহার করাই ভালো: ঠিক একটি চ্যানেলের সঙ্গে মেলে না এমন কোনো এন্ট্রি এই অ্যাকাউন্টের উত্তর ধীর করে দেয়, সরাসরি বার্তাসহ। শুধু সরাসরি বার্তা ও উল্লেখের উত্তর দিতে খালি রাখুন।'
       },
       email: {
         apiKey: 'AgentMail API কী',

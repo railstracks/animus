@@ -77,7 +77,12 @@ export const channels = {
       mattermost: {
         accessToken: '存取權杖',
         accessTokenHint: '留空以保留現有權杖',
-        serverUrl: '伺服器 URL'
+        serverUrl: '伺服器 URL',
+        pollInterval: '輪詢間隔（秒）',
+        respondToDm: '回覆直接訊息',
+        respondToMentions: '回應提及',
+        respondToChannels: '回覆追蹤頻道中嘅任何訊息',
+        respondToChannelsHint: '頻道名稱或 ID，每行一個。建議用 ID：如果有項目唔係啱啱對應一個頻道，呢個帳戶嘅回覆就會變慢，直接訊息都一樣。留空代表只回覆直接訊息同提及。'
       },
       email: {
         apiKey: 'AgentMail API 金鑰',

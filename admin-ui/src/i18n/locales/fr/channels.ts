@@ -77,7 +77,12 @@ export const channels = {
       mattermost: {
         accessToken: 'Jeton d\'accès',
         accessTokenHint: 'Laisser vide pour conserver le jeton actuel',
-        serverUrl: 'URL du serveur'
+        serverUrl: 'URL du serveur',
+        pollInterval: 'Intervalle d\'interrogation (secondes)',
+        respondToDm: 'Répondre aux messages directs',
+        respondToMentions: 'Répondre aux mentions',
+        respondToChannels: 'Répondre à tout message dans les canaux suivis',
+        respondToChannelsHint: 'Noms de canaux ou identifiants, un par ligne. Préférez les identifiants : une entrée qui ne correspond pas exactement à un canal ralentit les réponses de ce compte, messages directs compris. Laissez vide pour répondre uniquement aux messages directs et aux mentions.'
       },
       email: {
         apiKey: 'Clé API AgentMail',

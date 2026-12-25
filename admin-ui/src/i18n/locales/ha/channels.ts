@@ -77,7 +77,12 @@ export const channels = {
       mattermost: {
         accessToken: 'Alamar Shiga',
         accessTokenHint: 'Bari babu don kiyaye alamar yanzu',
-        serverUrl: 'URL na sabar'
+        serverUrl: 'URL na sabar',
+        pollInterval: 'Dakin Bincika (daƙiƙa)',
+        respondToDm: 'Amsa saƙonnin kai tsaye',
+        respondToMentions: 'Amsa ga ambaton',
+        respondToChannels: 'Amsa kowane saƙo a kanalan da ake bin',
+        respondToChannelsHint: 'Sunayen kanalan ko ID, daya a kowace layi. Abin da ya fi kyau ID ne: shigar da ba ta yi daidai da kanal guda ɗaya ba, kan sa wannan asusu ya amsa a hankali, har da saƙkonni kai tsaye. Bar komai don amsa saƙkonni kai tsaye da ambaton kawai.'
       },
       email: {
         apiKey: 'Maɓallin API AgentMail',

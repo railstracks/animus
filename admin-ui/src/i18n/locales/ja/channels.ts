@@ -77,7 +77,12 @@ export const channels = {
       mattermost: {
         accessToken: 'アクセストークン',
         accessTokenHint: '空欄のままにすると現在のトークンが保持されます',
-        serverUrl: 'サーバーURL'
+        serverUrl: 'サーバーURL',
+        pollInterval: 'ポーリング間隔（秒）',
+        respondToDm: 'ダイレクトメッセージに返信する',
+        respondToMentions: 'メンションに応答する',
+        respondToChannels: '追跡チャンネルのすべてのメッセージに応答',
+        respondToChannelsHint: 'チャンネル名または ID（1行に1つ）。ID の使用をおすすめします：ちょうど 1 つのチャンネルに一致しない項目があると、ダイレクトメッセージを含め、このアカウントの応答が遅くなります。ダイレクトメッセージとメンションにのみ応答するには空にしてください。'
       },
       email: {
         apiKey: 'AgentMail API キー',
