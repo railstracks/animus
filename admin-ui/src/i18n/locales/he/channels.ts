@@ -74,6 +74,11 @@ export const channels = {
         instanceUrl: 'כתובת URL של האינסטנס',
         pollInterval: 'מרווח סקר (שניות)'
       },
+      mattermost: {
+        accessToken: 'אסימון גישה',
+        accessTokenHint: 'השאר ריק כדי לשמור את האסימון הנוכחי',
+        serverUrl: 'כתובת URL של השרת'
+      },
       email: {
         apiKey: 'מפתח API של AgentMail',
         apiKeyHint: 'השאר ריק כדי לשמור על המפתח הנוכחי',

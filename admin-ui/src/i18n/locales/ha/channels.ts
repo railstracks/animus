@@ -74,6 +74,11 @@ export const channels = {
         instanceUrl: 'URL ɗin Instance',
         pollInterval: 'Dakin Bincika (daƙiƙa)'
       },
+      mattermost: {
+        accessToken: 'Alamar Shiga',
+        accessTokenHint: 'Bari babu don kiyaye alamar yanzu',
+        serverUrl: 'URL na sabar'
+      },
       email: {
         apiKey: 'Maɓallin API AgentMail',
         apiKeyHint: 'Bar komai don kiyaye maɓallin yanzu',

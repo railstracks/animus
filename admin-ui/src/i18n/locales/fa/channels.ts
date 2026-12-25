@@ -74,6 +74,11 @@ export const channels = {
         instanceUrl: 'URL نمونه',
         pollInterval: 'فاصله نظرسنجی (ثانیه)'
       },
+      mattermost: {
+        accessToken: 'توکن دسترسی',
+        accessTokenHint: 'برای حفظ توکن فعلی خالی بگذارید',
+        serverUrl: 'نشانی URL سرور'
+      },
       email: {
         apiKey: 'AgentMail API Key',
         apiKeyHint: 'برای حفظ کلید فعلی، خالی بگذارید',

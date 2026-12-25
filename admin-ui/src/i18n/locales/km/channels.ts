@@ -74,6 +74,11 @@ export const channels = {
         instanceUrl: 'URL របស់ instance',
         pollInterval: 'ចន្លោះពេល poll (វិនាទី)'
       },
+      mattermost: {
+        accessToken: 'ថូខឹនចូលដំណើរការ',
+        accessTokenHint: 'ទុកឲ្យទំនេរដើម្បីរក្សាថូខឹនបច្ចុប្បន្ន',
+        serverUrl: 'URL របស់ម៉ាស៊ីនមេ'
+      },
       email: {
         apiKey: 'AgentMail API Key',
         apiKeyHint: 'ទុក​ទទេ​ដើម្បី​រក្សា​សោ​បច្ចុប្បន្ន',
