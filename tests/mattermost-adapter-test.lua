@@ -1624,15 +1624,71 @@ check("a full scan window is flagged, never passed off as quiet", r.output.trunc
 check("…and logged", has_log("WARN", "scan cap"))
 
 reset()
+-- #415: a sweep that meets a channel it cannot read keeps going, instead
+-- of returning the failure and dropping what the channels before it had
+-- gathered (their cursors were already saved, so those posts were lost for
+-- good). `release` refuses while release_refuses is set; refuse_all makes
+-- every channel refuse, for the case where nothing at all is read.
+local release_refuses, refuse_all = true, false
 on("GET", "/api/v4/channels/{id}/posts", function(url, headers, body, caps)
-    if caps.id == CH_DEV then
+    if refuse_all or (release_refuses and caps.id == CH_DEV) then
         return app_error(403, "harness.forbidden.app_error", "forbidden")
     end
     return resp(200, post_list(feed[caps.id] or {}))
 end)
 r = call("poll")
-check("a channel that refuses the read fails the poll, naming the channel", r.success == false
-    and r.http_status == 403 and r.error:find("[channel steadyfort/release]", 1, true), r.error)
+-- A failed poll carries no output: read the digest through a stand-in so
+-- that a regression prints as FAIL lines instead of stopping the harness.
+local out = r.output or { posts = {}, baselined = {} }
+check("a first sweep past a channel that refuses the read still answers", r.success == true
+    and type(out.baselined) == "table" and #out.baselined == 5 and #out.posts == 0, r.error)
+check("…reports the refusing channel in errors: name, id, status and reason",
+    type(out.errors) == "table" and #out.errors == 1
+    and out.errors[1].channel == "steadyfort/release"
+    and out.errors[1].channel_id == CH_DEV
+    and out.errors[1].http_status == 403
+    and out.errors[1].error:find("HTTP 403", 1, true) ~= nil,
+    out.errors and json.encode(out.errors) or "no errors in the digest")
+check("…and leaves the refusing channel's cursor alone (it is not baselined)",
+    cfg("since." .. CH_DEV) == "", tostring(cfg("since." .. CH_DEV)))
+
+-- The point of the fix: the five channels that do answer are still delivered.
+busy_square()
+r = call("poll")
+out = r.output or { posts = {}, baselined = {} }
+check("the sweep delivers what the readable channels gathered", r.success == true
+    and #out.posts == 5 and numbers_of(out.posts) == "60,41,48,49,50",
+    r.output and numbers_of(out.posts) or r.error)
+check("…and still reports the refusal, once", type(out.errors) == "table"
+    and #out.errors == 1 and out.baselined == nil, out.errors and json.encode(out.errors) or "no errors in the digest")
+check("…and its summary counts both sides", out.summary == "5 post(s) addressed to @kestrelbot "
+    .. "across 6 channel(s) polled; 1 channel(s) could not be read", out.summary)
+
+-- The channel becomes readable again: the next sweep reads it like any first
+-- poll — its backlog is not news — and the refusals end.
+release_refuses = false
+r = call("poll")
+out = r.output or { posts = {}, baselined = {} }
+check("a channel that recovers is baselined like a first poll, not replayed", r.success == true
+    and #out.posts == 0 and out.errors == nil
+    and type(out.baselined) == "table" and #out.baselined == 1
+    and out.baselined[1] == "steadyfort/release", json.encode(out))
+check("…and now holds a cursor", cfg("since." .. CH_DEV) ~= "", tostring(cfg("since." .. CH_DEV)))
+
+-- An explicit poll of the refusing channel alone reads nothing: that is the
+-- failed poll it always was.
+release_refuses = true
+r = call("poll", { channel_id = "release" })
+check("an explicit poll of a channel that refuses the read fails, naming the channel",
+    r.success == false and r.http_status == 403 and r.output == nil
+    and r.error:find("[channel steadyfort/release]", 1, true) ~= nil, r.error)
+
+-- So is a sweep in which every channel refuses.
+refuse_all = true
+r = call("poll")
+check("a sweep in which every channel refuses the read is a failed poll", r.success == false
+    and r.http_status == 403 and r.output == nil
+    and r.error:find("[channel ", 1, true) ~= nil, r.error)
 
 -- ---------------------------------------------------------------------------
 print("== every request of the run ==")

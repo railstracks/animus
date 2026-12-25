@@ -3,9 +3,10 @@
 --
 -- Issue #411, step 1: outbound actions plus a caller-driven poll.
 --
--- A stateless adapter registered via animus.register_channel(). Nothing in
--- the kernel starts a loop for this type: an agent (or a scheduler) calls
--- `poll` at a cadence. Waking an agent from an arriving message is kernel
+-- A stateless adapter registered via animus.register_channel(). The
+-- kernel's social poll loop (#415) calls `poll` at a cadence for a channel
+-- of this type and wakes the agent on what it surfaces; `poll` stays
+-- callable by hand. Waking an agent from an arriving message is kernel
 -- work and is not in this file.
 --
 -- Contract source: mattermost-server v11.7.18 — api4/{post,channel,reaction,
@@ -110,8 +111,9 @@ end
 
 --- Every action starts from the platform id, which must name this adapter
 --- and an instance. Nothing else can supply it: the kernel fills a missing
---- platform_id from the session's latest arrival, and a channel of this
---- type has none until an inbound lane exists.
+--- platform_id from the session's latest arrival, which a channel of this
+--- type has only once its inbound lane (#415) has delivered one. An action
+--- run by hand states it.
 local function platform_of(args, action)
     local pid = args.platform_id
     if not pid or pid == "" then
@@ -741,9 +743,11 @@ local function do_poll(args)
         if not channels then return err end
     end
 
-    local items, baselined = {}, {}
+    local items, baselined, unreadable = {}, {}, {}
     local truncated = false
     local author_ids = {}
+    -- The first channel that could not be read, as the failure it was.
+    local first_failure = nil
 
     for _, ch in ipairs(channels) do
         local channel_id = ch.id
@@ -761,15 +765,27 @@ local function do_poll(args)
             resp = api(platform_id, "GET", { "channels", channel_id, "posts" },
                 { query = { { "since", num_str(since - 1) } } })
         end
+        -- A channel that cannot be read is recorded and skipped: its cursor
+        -- stays where it was, so the next poll tries it again, and what the
+        -- channels before it gathered is still delivered (#415). Only a
+        -- sweep in which EVERY channel refused is itself a failure — that
+        -- is judged after the loop.
         if resp.status ~= 200 then
             local failure = fail_for("poll", resp)
             failure.error = failure.error .. " [channel " .. channel_label(ch) .. "]"
-            return failure
+            unreadable[#unreadable + 1] = { channel = channel_label(ch), channel_id = channel_id,
+                error = failure.error, http_status = failure.http_status }
+            first_failure = first_failure or failure
+            goto continue
         end
         local data = json_decode_safe(resp.body)
         if type(data) ~= "table" then
-            return { success = false,
+            local failure = { success = false,
                 error = "poll: unexpected answer from the posts of " .. channel_label(ch) }
+            unreadable[#unreadable + 1] = { channel = channel_label(ch), channel_id = channel_id,
+                error = failure.error }
+            first_failure = first_failure or failure
+            goto continue
         end
 
         local top, new_boundary = top_of(data)
@@ -827,6 +843,14 @@ local function do_poll(args)
         if since <= 0 then
             baselined[#baselined + 1] = channel_label(ch)
         end
+        ::continue::
+    end
+
+    -- Every channel refused the read (an explicit poll of one channel that
+    -- refuses included): nothing was read, so this is the failed poll it
+    -- always was.
+    if #unreadable > 0 and #unreadable == #channels then
+        return first_failure
     end
 
     local ids = {}
@@ -855,6 +879,9 @@ local function do_poll(args)
     else
         summary = "nothing new across " .. tostring(#channels) .. " channel(s) polled"
     end
+    if #unreadable > 0 then
+        summary = summary .. "; " .. tostring(#unreadable) .. " channel(s) could not be read"
+    end
 
     -- A JSON digest, like mastodon's poll — under `posts`, not `mentions`:
     -- the kernel's post-poll pass vaults the attachments of a `mentions`
@@ -867,6 +894,10 @@ local function do_poll(args)
     }
     if #baselined > 0 then digest.baselined = baselined end
     if truncated then digest.truncated = true end
+    -- The channels this sweep could not read, each {channel, channel_id,
+    -- error, http_status}: the caller reports them; the rest of the digest
+    -- stands.
+    if #unreadable > 0 then digest.errors = unreadable end
     return { success = true, output = digest }
 end
 

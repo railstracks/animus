@@ -321,6 +321,11 @@ ToolResult LuaTool::HandleDelete(const std::string& agentId, const Json::Value& 
 // ============================================================================
 
 LuaState& LuaTool::GetOrCreateState(const std::string& agentId) {
+    // This map is the kernel's, and the social poll loop reads it from its
+    // own thread: every lookup and insertion takes the registry lock
+    // (LuaStatesMutex). It is held here only, not across the Eval that
+    // follows.
+    std::lock_guard<std::mutex> registry(LuaStatesMutex());
     auto it = m_agentStates.find(agentId);
     if (it == m_agentStates.end()) {
         LuaState::Config config;

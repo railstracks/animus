@@ -13,6 +13,8 @@
 #include <vector>
 #include <iomanip>
 #include <ctime>
+#include <cstdio>
+#include <cstdlib>
 
 #include "animus_kernel/AgentConfigStore.h"
 #include "animus_kernel/ChannelHelpers.h"
@@ -56,6 +58,84 @@ bool GetBoolDefaultTrue(const Json::Value& v, const std::string& key) {
     }
     return !(s == "false" || s == "0" || s == "no" || s == "off");
 }
+
+// #415: a default-true switch read in EITHER JSON form. The two existing
+// readers each ignore the other's form (Discord's gate is bool-only, Slack's
+// string-only), so a form that saves a JSON false into a string-read switch
+// leaves it silently on. A bool or a number disables at zero; a string
+// disables on the GetBoolDefaultTrue negatives; unset, null and anything
+// else keep the default.
+bool GetSwitchDefaultTrue(const Json::Value& config, const std::string& key) {
+    if (!config.isObject() || !config.isMember(key)) return true;
+    const Json::Value& x = config[key];
+    if (x.isBool()) return x.asBool();
+    if (x.isIntegral()) return x.asInt64() != 0;
+    if (x.isString()) {
+        std::string s = x.asString();
+        for (auto& c : s) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return !(s == "false" || s == "0" || s == "no" || s == "off");
+    }
+    return true;
+}
+
+// #415: the social poll interval in seconds ("60" or 60), clamped to
+// [15, 3600]. The default is the Bluesky loop's fixed cadence; the floor is
+// the Mastodon form's minimum.
+int GetPollIntervalSeconds(const Json::Value& config) {
+    int seconds = 0;
+    if (config.isObject() && config.isMember("poll_interval")) {
+        const Json::Value& x = config["poll_interval"];
+        if (x.isString()) seconds = std::atoi(x.asString().c_str());
+        else if (x.isNumeric()) seconds = static_cast<int>(x.asDouble());
+    }
+    if (seconds <= 0) seconds = 60;
+    return std::max(15, std::min(3600, seconds));
+}
+
+// "a, b ,,c" -> {"a", "b", "c"}: a comma-separated config list.
+std::vector<std::string> SplitCommaList(const std::string& text) {
+    std::vector<std::string> out;
+    std::string item;
+    std::istringstream stream(text);
+    while (std::getline(stream, item, ',')) {
+        const auto first = item.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) continue;
+        const auto last = item.find_last_not_of(" \t\r\n");
+        out.push_back(item.substr(first, last - first + 1));
+    }
+    return out;
+}
+
+// "%Y-%m-%dT%H:%M:%SZ" (UTC, the adapter's iso_time) -> seconds since the
+// epoch. False when the text is not that shape.
+bool ParseUtcIso8601(const std::string& stamp, std::time_t& out) {
+    std::tm tm{};
+    int year = 0;
+    if (std::sscanf(stamp.c_str(), "%d-%d-%dT%d:%d:%d", &year, &tm.tm_mon,
+                    &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6) {
+        return false;
+    }
+    if (year < 1970 || tm.tm_mon < 1 || tm.tm_mon > 12 ||
+        tm.tm_mday < 1 || tm.tm_mday > 31) {
+        return false;
+    }
+    tm.tm_year = year - 1900;
+    tm.tm_mon -= 1;
+    out = ::timegm(&tm);
+    return true;
+}
+
+std::string TruncateForLog(const std::string& text, size_t maxChars) {
+    if (text.size() <= maxChars) return text;
+    return text.substr(0, maxChars) + "...[+" +
+           std::to_string(text.size() - maxChars) + " chars]";
+}
+
+// #415: an arrival older than this is logged and skipped, so a long downtime
+// does not become a burst of stale answers.
+constexpr std::time_t kSocialMaxArrivalAgeSeconds = 24 * 60 * 60;
 
 int64_t GetInt(const Json::Value& v, const std::string& key, int64_t def = 0) {
     if (v.isMember(key) && v[key].isInt64()) return v[key].asInt64();
@@ -1142,6 +1222,57 @@ void ChannelManager::StartChannel(const ChannelState& state) {
         }
 
         ALOG_INFO("channels", "Started Bluesky poller: " << state.name);
+        return;
+    }
+
+    // --- #415: Lua-adapter types with an inbound lane (generic poll loop) ---
+    // The adapter's `poll` action does the reading; this loop calls it on a
+    // cadence and dispatches what it surfaces. Only when the kernel wired
+    // the seam. Otherwise the type falls through to the #144 log below,
+    // exactly as before.
+    if (IsSocialPollType(state.type) && m_socialPoller) {
+        std::lock_guard<std::mutex> lock(m_pollersMutex);
+        auto existing = m_pollers.find(state.name);
+        if (existing != m_pollers.end() && existing->second->active) {
+            // The Bluesky and WhatsApp blocks start their thread before they
+            // register the poller, so overwriting a live slot would destroy
+            // a joinable std::thread. Here: say so, and leave it running.
+            ALOG_WARNING("channels", "a poller for '" << state.name
+                        << "' is already running. Not starting a second one");
+            return;
+        }
+
+        if (existing != m_pollers.end() && existing->second->thread.joinable()) {
+            // A loop that ended by itself (the adapter offered no poll)
+            // leaves a finished thread behind: join it before the slot is
+            // replaced, since dropping a joinable std::thread terminates
+            // the process. It never takes this mutex, so the join is instant.
+            existing->second->thread.join();
+        }
+        // Always a new state. What a manual cycle (PollSocialChannelNow)
+        // remembered stays with that cycle's state under shared ownership
+        // and is not carried over: across a start it is the adapter's own
+        // cursor that keeps a post from coming back.
+        auto poller = std::make_shared<PollerState>();
+        m_pollers[state.name] = poller;
+        poller->channel_name = state.name;
+        poller->channel_type = state.type;
+        poller->config = state.config;
+        poller->agent_id = GetString(state.config, "agent_id", "");
+        poller->consecutive_errors = 0;
+        poller->next_attempt = std::chrono::steady_clock::now();
+        poller->active = true;
+        try {
+            poller->thread = std::thread(&ChannelManager::SocialPollLoop, this, poller.get());
+        } catch (...) {
+            // Nothing may stay behind that claims to be running.
+            poller->active = false;
+            m_pollers.erase(state.name);
+            throw;
+        }
+
+        ALOG_INFO("channels", "Started social poller: " << state.name << " (type '"
+                  << state.type << "', every " << GetPollIntervalSeconds(state.config) << "s)");
         return;
     }
 
@@ -2350,6 +2481,462 @@ void ChannelManager::BlueskyChatPollLoop(PollerState* state) {
             m_httpClient.Execute(readReq);
         }
     }
+}
+
+// ============================================================================
+// Generic social poll loop (#415)
+// ============================================================================
+//
+// For a channel type whose adapter is a Lua plugin with a `poll` action
+// (Mattermost first). Each cycle calls the kernel's seam, which runs that
+// action on the channel's own agent's VM; the digest that comes back is
+// gated here and handed to the one dispatch path every channel uses.
+// Modelled on BlueskyPollLoop. A cycle runs inside a try/catch (an exception
+// on the loop thread would terminate the daemon) and holds no ChannelManager
+// mutex while it runs, because dispatch may call back into this manager.
+
+bool ChannelManager::IsSocialPollType(const std::string& type) {
+    return type == "mattermost";
+}
+
+ChannelManager::SocialPollOutcome ChannelManager::SocialPollCall(
+        PollerState* state, const std::string& channelId) {
+    SocialPollOutcome out;
+    if (!m_socialPoller) {
+        out.kind = SocialPollOutcome::Kind::Unsupported;
+        out.error = "no social poller is wired into ChannelManager";
+        return out;
+    }
+
+    std::optional<ToolResult> result;
+    try {
+        result = m_socialPoller(state->agent_id, state->channel_type,
+                                state->channel_name, channelId);
+    } catch (const std::exception& e) {
+        out.error = std::string("the poll threw: ") + e.what();
+        return out;
+    } catch (...) {
+        out.error = "the poll threw a non-standard exception";
+        return out;
+    }
+
+    if (!result) {
+        // The kernel side logged the reason: no VM for the agent, no social
+        // plugin of this type, or a plugin without a `poll` action.
+        out.kind = SocialPollOutcome::Kind::Unsupported;
+        out.error = "the adapter offers no poll for this channel";
+        return out;
+    }
+    if (!result->success) {
+        out.error = result->error.empty() ? "the poll failed without a reason"
+                                          : result->error;
+        return out;
+    }
+
+    // The digest is an object with a `posts` list. An empty Lua table
+    // arrives as {} (an object), and the quiet case is exactly that, so an
+    // empty object means nothing new. Anything else under `posts` is not a
+    // digest this loop can read.
+    Json::Value digest = ParseJson(result->output);
+    if (!digest.isObject()) {
+        out.error = "the poll returned no digest object";
+        return out;
+    }
+    if (digest.isMember("posts")) {
+        const Json::Value& posts = digest["posts"];
+        const bool emptyObject = posts.isObject() && posts.size() == 0;
+        if (!(posts.isArray() || posts.isNull() || emptyObject)) {
+            out.error = "the digest's posts is not a list";
+            return out;
+        }
+    }
+    out.kind = SocialPollOutcome::Kind::Digest;
+    out.digest = std::move(digest);
+    return out;
+}
+
+size_t ChannelManager::DispatchSocialDigest(PollerState* state, const Json::Value& digest,
+                                            bool fromListen) {
+    std::vector<Json::Value> ordered;
+    if (digest.isMember("posts") && digest["posts"].isArray()) {
+        for (const auto& item : digest["posts"]) {
+            if (item.isObject()) ordered.push_back(item);
+        }
+    }
+    if (ordered.empty()) return 0;
+
+    // Oldest first: the adapter orders each channel's posts, but a sweep
+    // spans channels, and the ISO stamps sort as text.
+    std::stable_sort(ordered.begin(), ordered.end(),
+                     [](const Json::Value& a, const Json::Value& b) {
+                         return GetString(a, "created_at") < GetString(b, "created_at");
+                     });
+
+    auto remember = [state](const std::string& key) {
+        state->seenEventStrIds.insert(key);
+        state->socialSeenOrder.push_back(key);
+        // A std::set iterates in key order, not age: the deque says which
+        // id is the oldest.
+        while (state->seenEventStrIds.size() > PollerState::kMaxSeenIds &&
+               !state->socialSeenOrder.empty()) {
+            state->seenEventStrIds.erase(state->socialSeenOrder.front());
+            state->socialSeenOrder.pop_front();
+        }
+    };
+
+    const bool respondToDm = GetSwitchDefaultTrue(state->config, "respond_to_dm");
+    const bool respondToMentions = GetSwitchDefaultTrue(state->config, "respond_to_mentions");
+    const std::string& type = state->channel_type;
+    const std::time_t now = std::time(nullptr);
+    size_t dispatched = 0;
+
+    for (const Json::Value& item : ordered) {
+        const std::string messageId = GetString(item, "message_id");
+        const std::string channelId = GetString(item, "channel_id");
+        if (messageId.empty() || channelId.empty()) {
+            ALOG_WARNING("channels", "social poll: an item without message_id or "
+                        << "channel_id on '" << state->channel_name << "' is skipped");
+            continue;
+        }
+        const std::string dedupKey = channelId + ":" + messageId;
+        if (state->seenEventStrIds.count(dedupKey)) {
+            ALOG_DEBUG("channels", "social poll: " << dedupKey << " was already dispatched");
+            continue;
+        }
+
+        const std::string channelType = GetString(item, "channel_type");
+        const bool direct = channelType == "D" || channelType == "G";
+        auto flag = [&item](const char* key) {
+            return item.isMember(key) && item[key].isBool() && item[key].asBool();
+        };
+        const bool mentioned = flag("mentions_me");
+        const bool mentionsAll = flag("mentions_all");
+        const bool replyToOwn = flag("reply_to_own_post");
+        const bool addressed = mentioned || mentionsAll || replyToOwn;
+
+        if (!fromListen) {
+            // The adapter already kept only what is addressed to the account
+            // or arrives in a direct channel. These switches are the kernel's
+            // own say, one per kind.
+            if (direct) {
+                if (!respondToDm) {
+                    ALOG_DEBUG("channels", "social poll: " << dedupKey
+                              << " is a direct message and respond_to_dm is off");
+                    continue;
+                }
+            } else if (addressed) {
+                if (!respondToMentions) {
+                    ALOG_DEBUG("channels", "social poll: " << dedupKey
+                              << " is addressed and respond_to_mentions is off");
+                    continue;
+                }
+            } else {
+                ALOG_DEBUG("channels", "social poll: " << dedupKey
+                          << " is neither direct nor addressed, skipped");
+                continue;
+            }
+        }
+
+        std::time_t created = 0;
+        if (ParseUtcIso8601(GetString(item, "created_at"), created) &&
+            now - created > kSocialMaxArrivalAgeSeconds) {
+            ALOG_INFO("channels", "social poll: " << dedupKey << " on '"
+                      << state->channel_name << "' is more than 24h old, skipped");
+            continue;
+        }
+
+        // The author as a reader would name them: the display name, or the
+        // handle when there is none. Both are in the metadata.
+        const std::string handle = GetString(item, "author_handle");
+        std::string who = GetString(item, "author_display");
+        if (who.empty() && !handle.empty()) who = "@" + handle;
+        if (who.empty()) who = "someone";
+        const std::string channelLabel = GetString(item, "channel");
+        const std::string root = GetString(item, "thread_root_id");
+
+        std::string message = direct
+            ? "[Mattermost DM from " + who + "]: "
+            : "[Mattermost message from " + who + " in " + channelLabel + "]: ";
+        message += GetString(item, "text");
+        // The adapter lists files as {id, name, size, mime_type} and
+        // publishes no url (they sit behind its token), so they are named,
+        // not fetched. A post without files carries an empty Lua table, which
+        // arrives as {} — an object, not an empty array.
+        const Json::Value& files = item.isMember("files") ? item["files"] : Json::Value::nullSingleton();
+        if (files.isArray() && files.size() > 0) {
+            std::string names;
+            for (const auto& file : files) {
+                if (!file.isObject()) continue;
+                if (!names.empty()) names += ", ";
+                names += GetString(file, "name");
+                if (file.isMember("size") && file["size"].isIntegral()) {
+                    names += " (" + file["size"].asString() + " bytes)";
+                }
+            }
+            if (!names.empty()) message += "\n[attachments, not downloaded: " + names + "]";
+        }
+
+        // The keys ChannelContextStore reads (src/kernel/session/
+        // ChannelContextStore.cpp), then the ones that say why the item
+        // surfaced, under the channel type like bluesky_post_uris.
+        Json::Value meta(Json::objectValue);
+        meta["message_type"] = direct ? "chat" : "wall";
+        meta["delivery"] = "tool";
+        meta["author_id"] = GetString(item, "author_id");
+        meta["author_handle"] = handle;
+        Json::Value origin(Json::objectValue);
+        if (!handle.empty()) origin["user"] = "@" + handle;
+        origin["user_display"] = GetString(item, "author_display");
+        origin["user_id"] = GetString(item, "author_id");
+        origin["channel"] = channelLabel;
+        origin["channel_id"] = channelId;
+        origin["channel_type"] = channelType;
+        meta["origin"] = origin;
+        meta["source_message_id"] = messageId;
+        if (!root.empty()) meta["thread_root_id"] = root;
+        // How the answer lands: a channel post with action=reply (the fill in
+        // ChannelsTool supplies post_id and root_id from this arrival), a
+        // direct message with action=post (the same fill supplies channel_id).
+        meta["reply_instructions"] = direct
+            ? "This is a Mattermost direct message. Answer with the channels tool: "
+              "action=post, content=<your reply>. channel_id is filled in for you."
+            : "This is a Mattermost channel message. Answer with the channels tool: "
+              "action=reply, content=<your reply>. post_id and root_id are filled "
+              "in for you; the answer lands in that post's thread.";
+        Json::Value ids(Json::arrayValue);
+        ids.append(messageId);
+        meta[type + "_post_ids"] = ids;
+        if (mentioned) meta[type + "_mentioned"] = true;
+        if (mentionsAll) meta[type + "_mentions_all"] = true;
+        if (replyToOwn) meta[type + "_reply_to_own_post"] = true;
+        if (fromListen) meta[type + "_listened"] = true;
+
+        if (direct) {
+            DispatchToSession(state, "peer:" + channelId, message, "chat",
+                              channel_detail::JsonCompact(meta));
+        } else {
+            // A thread is one conversation: a reply in a thread joins the
+            // session of its root; a post of its own is a session of its own
+            // (the Bluesky thread rule).
+            const std::string sessionRoot = root.empty() ? messageId : root;
+            DispatchToSession(state, "post:" + messageId, message, "wall",
+                              channel_detail::JsonCompact(meta),
+                              "wall:" + state->channel_name + ":" + sessionRoot);
+        }
+
+        remember(dedupKey);
+        dispatched++;
+    }
+    return dispatched;
+}
+
+void ChannelManager::SocialPollLoop(PollerState* state) {
+    ALOG_INFO("channels", "social poll loop starting for " << state->channel_name
+              << " (type '" << state->channel_type << "', every "
+              << GetPollIntervalSeconds(state->config) << "s)");
+    while (state->active && !m_stopRequested) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < state->next_attempt) {
+            const auto sleepMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                state->next_attempt - now).count();
+            // Short slices: StopChannel joins this thread, and a join should
+            // not wait out a whole interval.
+            std::this_thread::sleep_for(std::chrono::milliseconds(
+                std::min(sleepMs, (int64_t)1000)));
+            continue;
+        }
+        SocialPollReport report;
+        if (!SocialPollTick(state, &report)) {
+            ALOG_INFO("channels", "social poll loop for " << state->channel_name
+                      << " ended: " << report.error);
+            return;
+        }
+    }
+    ALOG_INFO("channels", "social poll loop ended for " << state->channel_name);
+}
+
+bool ChannelManager::SocialPollTick(PollerState* state, SocialPollReport* report) {
+    // One cycle at a time on a state, whoever starts it. A flag rather than
+    // a mutex held across the cycle: dispatch may call back into this
+    // manager, and a manager mutex taken there must never be waited for by
+    // anyone who could be holding one here.
+    bool expected = false;
+    if (!state->ticking.compare_exchange_strong(expected, true)) {
+        report->ok = false;
+        report->error = "a poll cycle is already running for this channel";
+        return true;
+    }
+    struct ResetTicking {
+        std::atomic<bool>& flag;
+        ~ResetTicking() { flag.store(false); }
+    } resetTicking{state->ticking};
+
+    // A cycle already running when Stop or Shutdown came along finishes what
+    // it is doing, like every other loop here; but no cycle STARTS afterwards.
+    // The loop threads are joined by those two, a cycle on some other thread
+    // (PollSocialChannelNow) is not.
+    if (m_stopRequested) {
+        report->ok = false;
+        report->error = "the channel manager is stopping";
+        return true;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    std::string firstError;
+    bool failed = false;
+    auto noteFailure = [&firstError, &failed](std::string why) {
+        if (!failed) firstError = std::move(why);
+        failed = true;
+    };
+    auto unavailable = [state, report](const SocialPollOutcome& poll) {
+        ALOG_WARNING("channels", "inbound for '" << state->channel_name << "' (type '"
+                    << state->channel_type
+                    << "') is off: its adapter offers no poll here — the warning "
+                       "before this line says why. The poll loop ends");
+        report->supported = false;
+        report->error = poll.error;
+        state->active = false;
+        return false;
+    };
+    auto noteDigestErrors = [state, report](const Json::Value& digest, const char* what) {
+        if (!digest.isMember("errors") || !digest["errors"].isArray() ||
+            digest["errors"].size() == 0) {
+            return;
+        }
+        // The adapter kept going past a channel that refused the read, so
+        // what it gathered is dispatched. The refusal is reported, but it is
+        // not a failed cycle: one member channel that stays unreadable must
+        // not stretch the cadence of every other channel by backing the loop
+        // off. That channel's cursor is unchanged, so the next cycle at the
+        // normal interval tries it again.
+        std::string first;
+        if (digest["errors"][0].isObject()) {
+            first = GetString(digest["errors"][0], "error");
+            if (first.empty()) first = "an error entry without a reason";
+        } else if (digest["errors"][0].isString()) {
+            first = digest["errors"][0].asString();
+        } else {
+            first = "an unreadable error entry";
+        }
+        ALOG_WARNING("channels", "the " << what << " poll of '" << state->channel_name
+                    << "' skipped " << digest["errors"].size() << " channel(s): "
+                    << TruncateForLog(first, 300));
+        if (report->error.empty()) report->error = first;
+    };
+
+    try {
+        // 1. listen_channels: everything new in the named channels, addressed
+        //    or not. Polled first; they share the adapter's cursor with the
+        //    sweep, so nothing comes back from both.
+        for (const auto& ref : SplitCommaList(GetString(state->config, "listen_channels"))) {
+            const SocialPollOutcome poll = SocialPollCall(state, ref);
+            if (poll.kind == SocialPollOutcome::Kind::Unsupported) return unavailable(poll);
+            if (poll.kind == SocialPollOutcome::Kind::Failed) {
+                ALOG_WARNING("channels", "listen_channels: the poll of '" << ref << "' on '"
+                            << state->channel_name << "' failed: "
+                            << TruncateForLog(poll.error, 300));
+                noteFailure(poll.error);
+                continue;
+            }
+            report->dispatched += DispatchSocialDigest(state, poll.digest, true);
+            noteDigestErrors(poll.digest, "listen_channels");
+        }
+
+        // 2. The adapter's own sweep: what is addressed to the account.
+        const SocialPollOutcome sweep = SocialPollCall(state, "");
+        if (sweep.kind == SocialPollOutcome::Kind::Unsupported) return unavailable(sweep);
+        if (sweep.kind == SocialPollOutcome::Kind::Failed) {
+            noteFailure(sweep.error);
+        } else {
+            report->dispatched += DispatchSocialDigest(state, sweep.digest, false);
+            noteDigestErrors(sweep.digest, "sweep");
+        }
+    } catch (const std::exception& e) {
+        noteFailure(std::string("the cycle threw: ") + e.what());
+    } catch (...) {
+        noteFailure("the cycle threw a non-standard exception");
+    }
+
+    if (failed) {
+        // The adapter's retry_after does not survive the C++ boundary, so
+        // the backoff is the loop's own: the Bluesky loop's numbers.
+        state->consecutive_errors++;
+        const int backoffSeconds = std::min(300, 30 * state->consecutive_errors);
+        state->next_attempt = now + std::chrono::seconds(backoffSeconds);
+        report->nextAttemptInSeconds = backoffSeconds;
+        ALOG_WARNING("channels", "poll on '" << state->channel_name << "' (type '"
+                    << state->channel_type << "') failed: "
+                    << TruncateForLog(firstError, 300) << " (error "
+                    << state->consecutive_errors << "; next attempt in "
+                    << backoffSeconds << "s)");
+    } else {
+        state->consecutive_errors = 0;
+        const int interval = GetPollIntervalSeconds(state->config);
+        state->next_attempt = now + std::chrono::seconds(interval);
+        report->nextAttemptInSeconds = interval;
+    }
+    report->ok = !failed;
+    // A failure is the cycle's reason and wins. A skipped channel, which
+    // noteDigestErrors wrote here as the cycle went, is the report's reason
+    // only when nothing failed.
+    if (failed) report->error = firstError;
+    report->consecutiveErrors = state->consecutive_errors;
+    return true;
+}
+
+ChannelManager::SocialPollReport ChannelManager::PollSocialChannelNow(
+        const std::string& channelName) {
+    SocialPollReport report;
+
+    // The channel's registration is read under its own mutex, before the
+    // pollers mutex: that is the order Initialize() takes them in.
+    ChannelState snapshot;
+    {
+        std::lock_guard<std::mutex> channelsLock(m_channelsMutex);
+        auto it = m_channels.find(channelName);
+        if (it == m_channels.end()) {
+            report.supported = false;
+            report.error = "no channel named '" + channelName + "'";
+            return report;
+        }
+        snapshot = it->second;
+    }
+    if (!IsSocialPollType(snapshot.type)) {
+        report.supported = false;
+        report.error = "channel '" + channelName + "' is of type '" + snapshot.type +
+                       "', which has no social poll loop";
+        return report;
+    }
+
+    std::shared_ptr<PollerState> state;
+    {
+        std::lock_guard<std::mutex> pollersLock(m_pollersMutex);
+        auto existing = m_pollers.find(channelName);
+        if (existing != m_pollers.end()) {
+            state = existing->second;
+        } else {
+            // No loop for it: a state of its own (no thread), shared by the
+            // manual cycles until the channel is next started or stopped.
+            state = std::make_shared<PollerState>();
+            state->channel_name = channelName;
+            state->channel_type = snapshot.type;
+            state->config = snapshot.config;
+            state->agent_id = GetString(snapshot.config, "agent_id", "");
+            m_pollers[channelName] = state;
+        }
+    }
+    if (!IsSocialPollType(state->channel_type)) {
+        report.supported = false;
+        report.error = "the poller for '" + channelName + "' is of type '" +
+                       state->channel_type + "', which has no social poll loop";
+        return report;
+    }
+    // The pollers mutex is released before the cycle: the cycle's dispatch
+    // reads the channel under m_channelsMutex, and Initialize() takes
+    // m_channelsMutex before m_pollersMutex. The shared_ptr keeps the state
+    // alive whatever StopChannel or Shutdown do to the registry meanwhile.
+    SocialPollTick(state.get(), &report);
+    return report;
 }
 
 void ChannelManager::DispatchToSession(PollerState* state,

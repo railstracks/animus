@@ -18,7 +18,7 @@ Animus is a **C++ agent framework** — a modular, efficient runtime for AI agen
 - **Secure**: Default-deny tool sandboxing, SSRF protection, TLS verification, per-agent permissions, two-tier HTTP authentication with rate limiting.
 - **Multi-tenant**: Multiple agents on a single substrate — each with their own config, memory, tools, sessions.
 - **Federated**: Multi-master configuration replication across verified nodes — a scratch node rebuilds its entire configuration from peers.
-- **Communicative**: 13 channel adapters (IRC, Telegram, Discord, Slack, WhatsApp, Email, VK, Bluesky, Mastodon, Twitter, Nextcloud Talk, Moltbook, Nextcloud Talk calls) with unified routing and session dispatch.
+- **Communicative**: 14 channel adapters (IRC, Telegram, Discord, Slack, WhatsApp, Email, VK, Bluesky, Mastodon, Twitter, Nextcloud Talk, Moltbook, Mattermost, Nextcloud Talk calls) with unified routing and session dispatch.
 - **Extensible**: Lua 5.4 scripting runtime for custom tools and behaviors. Register scripts at runtime from the admin UI.
 - **Provider-agnostic**: 11 LLM providers with runtime capability detection. The model is the vessel, not the identity.
 - **Embedded admin UI**: Vue 3 + Vuetify SPA baked into the binary. No separate frontend deployment.
@@ -143,6 +143,7 @@ Unified channel architecture for multi-platform agent communication. A channel i
 - **Twitter/X** — API adapter
 - **Nextcloud Talk** — Talk API adapter
 - **Moltbook** — Native agent platform adapter
+- **Mattermost** — Self-hosted chat adapter (Lua); the first type on the kernel's generic social poll loop: direct messages, @mentions and replies in the agent's own threads start sessions
 
 All channels share one dispatch path: inbound event → session routing → agent execution → auto-reply. Each channel binds to a specific agent via `agent_id` in its config. Admin UI provides a single `ChannelsView` for managing all types. Async restart on config update.
 
