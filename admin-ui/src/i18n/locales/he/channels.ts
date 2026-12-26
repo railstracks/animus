@@ -74,6 +74,16 @@ export const channels = {
         instanceUrl: 'כתובת URL של האינסטנס',
         pollInterval: 'מרווח סקר (שניות)'
       },
+      mattermost: {
+        accessToken: 'אסימון גישה',
+        accessTokenHint: 'השאר ריק כדי לשמור את האסימון הנוכחי',
+        serverUrl: 'כתובת URL של השרת',
+        pollInterval: 'מרווח סקר (שניות)',
+        respondToDm: 'השב להודעות ישירות',
+        respondToMentions: 'הגיבו לאזכורים',
+        respondToChannels: 'הגב על כל הודעה בערוצים במעקב',
+        respondToChannelsHint: 'שמות ערוצים או מזהים, אחד בכל שורה. עדיף להשתמש במזהים: רשומה שאינה תואמת בדיוק ערוץ אחד גורמת לחשבון זה להשיב לאט יותר, כולל הודעות ישירות. השאר ריק כדי להשיב רק להודעות ישירות ולאזכורים.'
+      },
       email: {
         apiKey: 'מפתח API של AgentMail',
         apiKeyHint: 'השאר ריק כדי לשמור על המפתח הנוכחי',

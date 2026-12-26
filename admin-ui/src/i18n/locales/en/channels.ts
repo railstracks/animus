@@ -77,6 +77,16 @@ export const channels = {
         instanceUrl: 'Instance URL',
         pollInterval: 'Poll Interval (seconds)'
       },
+      mattermost: {
+        accessToken: 'Access Token',
+        accessTokenHint: 'Leave empty to keep current token',
+        serverUrl: 'Server URL',
+        pollInterval: 'Poll Interval (seconds)',
+        respondToDm: 'Respond to direct messages',
+        respondToMentions: 'Respond to mentions',
+        respondToChannels: 'Respond to any message in tracked channels',
+        respondToChannelsHint: 'Channel names or IDs, one per line. Prefer IDs: an entry that does not match exactly one channel makes this account answer more slowly, direct messages included. Leave empty to answer only direct messages and mentions.'
+      },
       email: {
         apiKey: 'AgentMail API Key',
         apiKeyHint: 'Leave empty to keep current key',

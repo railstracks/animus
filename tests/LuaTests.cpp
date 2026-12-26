@@ -1,5 +1,8 @@
 #include "animus_kernel/lua/LuaState.h"
 #include "animus_kernel/lua/LuaToolHandler.h"
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include "animus_kernel/lua/HttpUpload.h"
 #include "animus_kernel/lua/ScriptStore.h"
 #include "animus_kernel/tools/ToolRegistry.h"
@@ -13,6 +16,9 @@
 #include <vector>
 #include <fstream>
 #include <sstream>
+#include <memory>
+#include <optional>
+#include <unordered_map>
 #include <unistd.h>
 
 #include <json/json.h>
@@ -499,6 +505,146 @@ return "ok"
     // (AgentKernel Phase 2). Registry suppression is deliberate; assert it holds.
     Assert(!tools.Has("social_bluesky"),
            "social_bluesky must NOT appear as a standalone tool (composite-only design)");
+
+    std::cerr << " done\n";
+}
+
+// ============================================================================
+// #415: PollSocialPlugin — the kernel side of ChannelManager's social poll
+// seam. It runs the `poll` action of an agent's social plugin on that
+// agent's OWN Lua VM, so the adapter's config.get reads that agent's
+// namespace. "No inbound for this channel" (nullopt) and "the poll failed"
+// (a failed result) are kept apart: the first ends the poll loop, the
+// second only backs it off.
+// ============================================================================
+void TestPollSocialPlugin() {
+    std::cerr << "  TestPollSocialPlugin (#415)...";
+
+    ToolRegistry tools;
+    HttpClient http;
+    std::unordered_map<std::string, std::unique_ptr<LuaState>> states;
+
+    // One agent with one social plugin. The handler answers with its own
+    // arguments and the agent its VM belongs to, sorted, so the test sees
+    // exactly what the seam passed and whose namespace it ran in.
+    //   pollBody  what the poll action does before answering
+    auto addAgent = [&](const std::string& agentId, const std::string& pluginId,
+                        bool withPoll, const std::string& pollBody) {
+        LuaState::Config config;
+        config.agentId = agentId;
+        config.instructionLimit = 1'000'000;
+        auto lua = std::make_unique<LuaState>(config, tools, http);
+        const std::string script = R"lua(
+local function handler(args)
+    if args.action == "poll" then
+        )lua" + pollBody + R"lua(
+    end
+    local keys = {}
+    for k, v in pairs(args) do keys[#keys + 1] = k .. "=" .. tostring(v) end
+    keys[#keys + 1] = "agent=" .. tostring(config.get("agentId"))
+    table.sort(keys)
+    return { success = true, output = table.concat(keys, " ") }
+end
+local schema = {
+    post = { { name = "content", type = "string", required = true } }
+}
+)lua" + (withPoll
+                  ? R"lua(schema.poll = { { name = "channel_id", type = "string", required = false } })lua"
+                  : std::string()) + R"lua(
+animus.register_social({
+    id = ")lua" + pluginId + R"lua(",
+    name = "Test adapter",
+    capabilities = {"read"},
+    actions = {)lua" + (withPoll ? R"lua("post", "poll")lua" : R"lua("post")lua") + R"lua(},
+    schema = schema,
+    handler = handler
+})
+return "registered"
+)lua";
+        const std::string result = lua->Eval(script, "test");
+        Assert(result.find("registered") != std::string::npos,
+               "registration should succeed for '" + agentId + "', got: " + result);
+        states[agentId] = std::move(lua);
+    };
+
+    addAgent("kestrel", "mattermost", true, "");                      // the normal case
+    addAgent("no-poll", "mattermost", false, "");                     // no poll action
+    addAgent("other-type", "bluesky", true, "");                      // poll, but of another type
+    addAgent("loud", "mattermost", true, "error(\"boom from the adapter\")");  // a poll that throws
+
+    std::string why;
+
+    // Found by type, on that agent's own VM.
+    why.clear();
+    auto poll = PollSocialPlugin(states, "kestrel", "mattermost", "mm", "", &why);
+    Assert(poll.has_value(), "a plugin with poll is found by type; why: " + why);
+    if (poll) {
+        Assert(poll->success, "the poll action succeeds, error: " + poll->error);
+        Assert(poll->output.find("action=poll") != std::string::npos,
+               "the action asked for is poll, got: " + poll->output);
+        Assert(poll->output.find("platform_id=mattermost:mm") != std::string::npos,
+               "the channel arrives as platform_id <type>:<name>, got: " + poll->output);
+        Assert(poll->output.find("channel_id=") == std::string::npos,
+               "the sweep names no channel, got: " + poll->output);
+        Assert(poll->output.find("agent=kestrel") != std::string::npos,
+               "the poll runs on the channel's own agent's VM, so config.get reads that "
+               "agent, got: " + poll->output);
+    }
+
+    // A listen_channels entry is passed as channel_id.
+    poll = PollSocialPlugin(states, "kestrel", "mattermost", "mm", "town-square", &why);
+    Assert(poll && poll->success &&
+               poll->output.find("channel_id=town-square") != std::string::npos,
+           "an explicit channel is passed as channel_id" +
+               (poll ? ", got: " + poll->output : "; why: " + why));
+
+    // A plugin without a poll action is no inbound for the channel.
+    why.clear();
+    poll = PollSocialPlugin(states, "no-poll", "mattermost", "mm", "", &why);
+    Assert(!poll.has_value(), "a plugin without a poll action is no inbound");
+    Assert(why.find("no poll action") != std::string::npos,
+           "why names the missing poll action, got: " + why);
+
+    // The type has to match: an agent whose poll belongs to another type.
+    why.clear();
+    poll = PollSocialPlugin(states, "other-type", "mattermost", "mm", "", &why);
+    Assert(!poll.has_value(), "no plugin of the channel's type is no inbound");
+    Assert(why.find("no social plugin of type 'mattermost'") != std::string::npos,
+           "why names the type that is missing, got: " + why);
+    poll = PollSocialPlugin(states, "other-type", "bluesky", "mm", "", &why);
+    Assert(poll && poll->success &&
+               poll->output.find("agent=other-type") != std::string::npos,
+           "and that agent is found under its own type" +
+               (poll ? ", got: " + poll->output : "; why: " + why));
+
+    // No VM for the agent.
+    why.clear();
+    poll = PollSocialPlugin(states, "nobody", "mattermost", "mm", "", &why);
+    Assert(!poll.has_value(), "an agent with no Lua state is no inbound");
+    Assert(why.find("no Lua state") != std::string::npos,
+           "why says so, got: " + why);
+
+    states["hollow"] = nullptr;
+    poll = PollSocialPlugin(states, "hollow", "mattermost", "mm", "", &why);
+    Assert(!poll.has_value() && why.find("no Lua state") != std::string::npos,
+           "a null state is no state");
+
+    // A Lua error inside the action is a FAILED poll, not "no inbound":
+    // the loop backs off and tries again, it does not end.
+    poll = PollSocialPlugin(states, "loud", "mattermost", "mm", "", &why);
+    Assert(poll.has_value(),
+           "a plugin whose poll throws is still an inbound for the channel");
+    if (poll) {
+        Assert(!poll->success, "and the poll is a failure");
+        Assert(poll->error.find("boom from the adapter") != std::string::npos,
+               "carrying the Lua error, got: " + poll->error);
+    }
+
+    // The reason is optional to ask for.
+    poll = PollSocialPlugin(states, "nobody", "mattermost", "mm", "");
+    Assert(!poll.has_value(), "no reason asked for, and still no inbound");
+    poll = PollSocialPlugin(states, "kestrel", "mattermost", "mm", "");
+    Assert(poll && poll->success, "no reason asked for, and the poll runs");
 
     std::cerr << " done\n";
 }
@@ -1753,6 +1899,234 @@ void TestHttpUploadHelpers() {
     }
 }
 
+// ============================================================================
+// Test: the VM lock (#415)
+// ============================================================================
+// A poll and a tool call never overlap on one agent's Lua state. Threads
+// drive one registered tool on one state; the handler reads a counter, calls
+// a tool that takes a moment (the window in which another thread could slip
+// into the same state) and writes the counter back. Under the lock every
+// call answers cleanly and the hundred calls count to a hundred, each
+// answering with its own number.
+//
+// Without the lock this test does not fail, it dies: two threads in one
+// lua_State crash inside the Lua core before any result comes back (seen as
+// SIGABRT and as SIGSEGV when the lock line is removed on purpose; a
+// catch (...) around the call does not catch it). That dead process is the
+// failure this test reports.
+void TestLuaVMLock() {
+    std::cerr << "  TestLuaVMLock (#415)...";
+
+    ToolRegistry tools;
+    HttpClient http;
+
+    class SlowTool : public IToolHandler {
+    public:
+        ToolDefinition GetDefinition() const override {
+            ToolDefinition def;
+            def.name = "slow";
+            def.description = "Takes a moment and answers nothing";
+            def.resultMode = ToolResultMode::deliver_to_model;
+            return def;
+        }
+        ToolResult Execute(const ToolCall& call) override {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            ToolResult result;
+            result.call_id = call.id;
+            result.success = true;
+            return result;
+        }
+    };
+    tools.Register(std::make_unique<SlowTool>());
+
+    LuaState::Config config;
+    config.agentId = "test";
+    config.instructionLimit = 1'000'000;
+    LuaState lua(config, tools, http);
+
+    lua.Eval(R"lua(
+_count = 0
+animus.register_tool({
+    name = "bump",
+    description = "Counts a call, slowly",
+    parameters = {},
+    handler = function(args)
+        local n = _count
+        tools.slow({})
+        _count = n + 1
+        return { success = true, output = tostring(_count) }
+    end
+})
+return "registered"
+)lua", "test");
+
+    IToolHandler* handler = tools.Find("bump");
+    Assert(handler != nullptr, "bump tool should be findable");
+    if (!handler) {
+        std::cerr << " done\n";
+        return;
+    }
+
+    // Four threads, 25 calls each, released together. Every call spends at
+    // least 2 ms inside the slow tool, so the calls overlap for certain.
+    // Each thread records only its own slots: nothing is shared but the
+    // atomics until the threads are joined.
+    constexpr int kThreads = 4;
+    constexpr int kCalls = 25;
+    constexpr int kTotal = kThreads * kCalls;
+    std::atomic<bool> go{false};
+    std::atomic<int> succeeded{0};
+    std::vector<std::string> problems(kThreads);
+    std::vector<std::vector<std::string>> outputs(kThreads);
+
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            while (!go.load()) std::this_thread::yield();
+            for (int i = 0; i < kCalls; ++i) {
+                ToolCall call;
+                call.id = "lock-" + std::to_string(t) + "-" + std::to_string(i);
+                call.name = "bump";
+                call.arguments = "{}";
+                ToolResult result;
+                try {
+                    result = handler->Execute(call);
+                } catch (const std::exception& e) {
+                    problems[t] = std::string("a call threw: ") + e.what();
+                    return;
+                }
+                if (!result.success) {
+                    problems[t] = "a call failed: " + result.error;
+                    return;
+                }
+                ++succeeded;
+                outputs[t].push_back(result.output);
+            }
+        });
+    }
+    go.store(true);
+    for (auto& thread : threads) thread.join();
+
+    for (const auto& problem : problems) {
+        Assert(problem.empty(), "under the lock every call answers cleanly, but " + problem);
+    }
+    Assert(succeeded.load() == kTotal,
+           "every call succeeded, got " + std::to_string(succeeded.load()) + " of " +
+           std::to_string(kTotal));
+
+    // Results intact: each call answered with the count it produced, so the
+    // hundred answers are the numbers 1 to 100, each once.
+    std::vector<int> timesSeen(kTotal + 1, 0);
+    int unreadable = 0;
+    for (const auto& list : outputs) {
+        for (const auto& output : list) {
+            const auto first = output.find_first_of("0123456789");
+            const auto last = first == std::string::npos
+                                  ? std::string::npos
+                                  : output.find_first_not_of("0123456789", first);
+            const int number = first == std::string::npos
+                                   ? 0
+                                   : std::stoi(output.substr(
+                                         first, last == std::string::npos ? std::string::npos
+                                                                          : last - first));
+            if (number < 1 || number > kTotal) {
+                ++unreadable;
+            } else {
+                ++timesSeen[number];
+            }
+        }
+    }
+    int countedOnce = 0;
+    for (int n = 1; n <= kTotal; ++n) {
+        if (timesSeen[n] == 1) ++countedOnce;
+    }
+    Assert(unreadable == 0, "every answer carries a count, got " +
+                                 std::to_string(unreadable) + " without one");
+    Assert(countedOnce == kTotal,
+           "the calls counted 1 to " + std::to_string(kTotal) + ", each number once; " +
+           std::to_string(countedOnce) + " numbers came back exactly once");
+
+    const std::string count = lua.Eval("return _count", "test");
+    Assert(count.find(std::to_string(kTotal)) != std::string::npos,
+           "the state's own counter reads " + std::to_string(kTotal) + " afterwards, got: " + count);
+
+    std::cerr << " done\n";
+}
+
+// ============================================================================
+// Test: each call is budgeted by what it runs itself (#415)
+// ============================================================================
+// Lua's count hook is a period, not a one-shot budget: armed once, it fires
+// again every `instructionLimit` instructions executed on the state, by any
+// caller. A handler call used to run on whatever count the calls before it
+// had left, so one call in every so many died with "execution limit
+// exceeded", whichever call happened to cross the period. The social poll
+// loop calls a handler on the agent's state every cycle, which would have
+// made that lottery a steady failure. Each entry point arms the hook for
+// itself now.
+//
+// The handler below costs a small fraction of the limit per call, and a
+// hundred calls cost many limits in total: each must still answer.
+void TestInstructionBudgetPerCall() {
+    std::cerr << "  TestInstructionBudgetPerCall (#415)...";
+
+    ToolRegistry tools;
+    HttpClient http;
+    LuaState::Config config;
+    config.agentId = "budget";
+    config.instructionLimit = 20'000;
+    LuaState lua(config, tools, http);
+
+    lua.Eval(R"lua(
+_calls = 0
+animus.register_tool({
+    name = "tally",
+    description = "Counts its calls",
+    parameters = {},
+    handler = function(args)
+        local sum = 0
+        for i = 1, 400 do sum = sum + i end
+        _calls = _calls + 1
+        return { success = true, output = tostring(_calls) .. ":" .. sum }
+    end
+})
+return "registered"
+)lua", "budget");
+
+    IToolHandler* handler = tools.Find("tally");
+    Assert(handler != nullptr, "tally tool should be findable");
+    if (!handler) {
+        std::cerr << " done\n";
+        return;
+    }
+
+    constexpr int kCalls = 100;
+    int failed = 0;
+    std::string firstFailure;
+    for (int i = 0; i < kCalls; ++i) {
+        ToolCall call;
+        call.id = "budget-" + std::to_string(i);
+        call.name = "tally";
+        call.arguments = "{}";
+        const ToolResult result = handler->Execute(call);
+        if (!result.success) {
+            if (failed == 0) {
+                firstFailure = "call " + std::to_string(i + 1) + ": " + result.error;
+            }
+            ++failed;
+        }
+    }
+    Assert(failed == 0, "every call is budgeted by the instructions it runs itself, but " +
+                            std::to_string(failed) + " of " + std::to_string(kCalls) +
+                            " failed; the first: " + firstFailure);
+
+    const std::string calls = lua.Eval("return _calls", "budget");
+    Assert(calls.find(std::to_string(kCalls)) != std::string::npos,
+           "the handler ran to its end " + std::to_string(kCalls) + " times; the state counts: " + calls);
+
+    std::cerr << " done\n";
+}
+
 int main() {
     std::cerr << "Running Lua integration tests...\n";
 
@@ -1764,6 +2138,9 @@ int main() {
     TestPluginRegistration();
     TestInterfaceRegistration();
     TestSocialRegistration();
+    TestPollSocialPlugin();
+    TestLuaVMLock();
+    TestInstructionBudgetPerCall();
     TestToolBridge();
     TestLuaBridgeAgentIdentity();
     TestScriptStore();

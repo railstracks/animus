@@ -555,6 +555,54 @@ ToolResult ChannelsTool::Execute(const ToolCall& call) {
         }
     }
 
+    // ── #415: Mattermost direct messages are answered with action=post ──
+    // A direct message has no thread to reply into, so its arrival tells
+    // the model to answer with post — and the adapter's post needs the
+    // direct channel's id, which the model is never shown. That id is the
+    // arrival's peer_id: ChannelManager routes a direct message under
+    // "peer:<channel id>" and copies the key's value into the reply target.
+    //
+    // Same trust boundary as the reply fill above: missing fields only,
+    // explicit args always win. And narrower than the reply fill on
+    // purpose — a post is the model addressing a channel itself on every
+    // other platform, so this acts only where the latest arrival IS a
+    // Mattermost direct message ("chat"). After a channel post, or with a
+    // channel_id of the model's own, the call goes out exactly as written,
+    // and a channel_id the adapter still misses stays its error to raise.
+    if (m_channelContextStore && action == "post") {
+        std::string sessionKey = GetStringField(preArgs, "__session_key", "");
+        std::string agentId = GetStringField(preArgs, "__agent_id", "");
+
+        if (!sessionKey.empty()) {
+            auto latest = m_channelContextStore->LatestArrival(sessionKey, agentId);
+            if (latest && latest->channel_type == "mattermost" &&
+                latest->message_type == "chat" && !latest->peer_id.empty()) {
+                Json::Value args = ParseArgs(resolvedCall.arguments);
+                bool modified = false;
+                auto fillIfMissing = [&](const char* field,
+                                         const std::string& val) {
+                    if (val.empty()) return;
+                    if (!args.isMember(field) ||
+                        (args[field].isString() && args[field].asString().empty())) {
+                        args[field] = val;
+                        modified = true;
+                    }
+                };
+
+                fillIfMissing("platform_id", latest->platform_id);
+                fillIfMissing("channel_id", latest->peer_id);
+
+                if (modified) {
+                    Json::StreamWriterBuilder wb;
+                    wb.settings_["indentation"] = "";
+                    resolvedCall.arguments = Json::writeString(wb, args);
+                    preArgs = args;
+                    platformId = GetStringField(preArgs, "platform_id");
+                }
+            }
+        }
+    }
+
     // #159 outbound media: resolve files[] into kernel-validated
     // _media_files descriptors. The model never supplies _media_files —
     // it is stripped and rebuilt here on every send_media call.

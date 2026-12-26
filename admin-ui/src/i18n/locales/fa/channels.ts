@@ -74,6 +74,16 @@ export const channels = {
         instanceUrl: 'URL نمونه',
         pollInterval: 'فاصله نظرسنجی (ثانیه)'
       },
+      mattermost: {
+        accessToken: 'توکن دسترسی',
+        accessTokenHint: 'برای حفظ توکن فعلی خالی بگذارید',
+        serverUrl: 'نشانی URL سرور',
+        pollInterval: 'فاصله نظرسنجی (ثانیه)',
+        respondToDm: 'به پیام های مستقیم پاسخ دهید',
+        respondToMentions: 'به ذکرها پاسخ دهید',
+        respondToChannels: 'پاسخ به هر پیام در کانال‌های پیگیری شده',
+        respondToChannelsHint: 'نام کانال‌ها یا شناسه‌ها، هر خط یک مورد. شناسه‌ها را ترجیح دهید: مدخلی که دقیقاً با یک کانال مطابقت نداشته باشد باعث می‌شود این حساب کندتر پاسخ دهد، از جمله به پیام‌های مستقیم. برای پاسخ فقط به پیام‌های مستقیم و ذکر‌ها، خالی بگذارید.'
+      },
       email: {
         apiKey: 'AgentMail API Key',
         apiKeyHint: 'برای حفظ کلید فعلی، خالی بگذارید',

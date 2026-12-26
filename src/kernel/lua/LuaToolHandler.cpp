@@ -174,6 +174,11 @@ ToolResult LuaToolHandler::Execute(const ToolCall& call) {
         return result;
     }
 
+    // Whole call under the VM's lock (#415). A chain thread and the social
+    // poll loop can both call handlers on one agent's VM, and nothing else
+    // serialized them. Everything below touches the Lua stack.
+    std::lock_guard<std::recursive_mutex> vmLock(m_luaState->VmMutex());
+
     lua_State* L = m_luaState->GetRawState();
     if (!L) {
         result.success = false;
@@ -203,6 +208,10 @@ ToolResult LuaToolHandler::Execute(const ToolCall& call) {
 
     // Set g_activeState so config.get, animus.http_*, log.* work
     m_luaState->SetActiveState();
+
+    // This call answers for the instructions it runs itself (see
+    // LuaState::ArmInstructionLimit).
+    m_luaState->ArmInstructionLimit();
 
     // Call the Lua handler (1 arg, 1 return)
     int status = lua_pcall(L, 1, 1, 0);

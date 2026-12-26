@@ -1906,6 +1906,28 @@ bool AgentKernel::Start(const KernelConfig& config, std::string* error) {
                 return false;
             });
 
+        // #415: the inbound seam. ChannelManager's social poll loop calls
+        // this on the channel's poll thread to run the adapter's `poll`, on
+        // the channel's OWN agent's VM — config keys are strictly
+        // agent-scoped, and the credentials were mirrored under that agent
+        // (#181). Not through m_channelsTool: that one is bound to whichever
+        // agent was iterated first, so a channel with an agent_id could read
+        // the wrong namespace and find no credentials; and it vaults the
+        // attachments of the one digest shape it understands.
+        m_channelManager->SetSocialPoller(
+            [this](const std::string& agentId, const std::string& type,
+                   const std::string& name,
+                   const std::string& channelId) -> std::optional<ToolResult> {
+                std::string why;
+                std::optional<ToolResult> result =
+                    PollSocialPlugin(m_luaStates, agentId, type, name, channelId, &why);
+                if (!result) {
+                    ALOG_WARNING("channels", "inbound for '" << name << "' (type '"
+                                << type << "') has nothing to poll with: " << why);
+                }
+                return result;
+            });
+
         m_channelManager->Initialize();
     }
 
@@ -2769,6 +2791,7 @@ AgentStore& AgentKernel::Agents() {
 // ============================================================================
 
 void AgentKernel::EnsureLuaState(const std::string& agentId) {
+    std::lock_guard<std::mutex> registry(LuaStatesMutex());
     if (m_luaStates.find(agentId) != m_luaStates.end()) return;
 
     LuaState::Config config;

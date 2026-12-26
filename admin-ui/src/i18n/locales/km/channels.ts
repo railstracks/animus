@@ -74,6 +74,16 @@ export const channels = {
         instanceUrl: 'URL របស់ instance',
         pollInterval: 'ចន្លោះពេល poll (វិនាទី)'
       },
+      mattermost: {
+        accessToken: 'ថូខឹនចូលដំណើរការ',
+        accessTokenHint: 'ទុកឲ្យទំនេរដើម្បីរក្សាថូខឹនបច្ចុប្បន្ន',
+        serverUrl: 'URL របស់ម៉ាស៊ីនមេ',
+        pollInterval: 'ចន្លោះពេល poll (វិនាទី)',
+        respondToDm: 'ឆ្លើយតបទៅនឹងសារផ្ទាល់',
+        respondToMentions: 'ឆ្លើយតបទៅនឹងការលើកឡើង',
+        respondToChannels: 'ឆ្លើយតបរាល់សារក្នុងឆានែលដែលតាមដាន',
+        respondToChannelsHint: 'ឈ្មោះឆានែល ឬ លេខសម្គាល់ មួយក្នុងមួយបន្ទាត់។ គួរប្រើលេខសម្គាល់: ធាតុដែលមិនត្រូវជាមួយឆានែលមួយពិតប្រាកដ ធ្វើឱ្យគណនីនេះឆ្លើយតបយឺតជាងមុន រួមទាំងសារផ្ទាល់ផងដែរ។ ទុកទទេ ដើម្បីឆ្លើយតបតែសារផ្ទាល់ និងការលើកឡើងប៉ុណ្ណោះ។'
+      },
       email: {
         apiKey: 'AgentMail API Key',
         apiKeyHint: 'ទុក​ទទេ​ដើម្បី​រក្សា​សោ​បច្ចុប្បន្ន',

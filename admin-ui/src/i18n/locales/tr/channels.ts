@@ -74,6 +74,16 @@ export const channels = {
         instanceUrl: 'Örnek URL',
         pollInterval: 'Yoklama Aralığı (saniye)'
       },
+      mattermost: {
+        accessToken: 'Erişim Belirteci',
+        accessTokenHint: 'Mevcut belirteci korumak için boş bırakın',
+        serverUrl: 'Sunucu URL\'si',
+        pollInterval: 'Yoklama Aralığı (saniye)',
+        respondToDm: 'Doğrudan mesajlara yanıt verin',
+        respondToMentions: 'Bahsedilenlere yanıt verme',
+        respondToChannels: 'İzlenen kanallardaki her mesaja yanıt ver',
+        respondToChannelsHint: 'Kanal adları veya kimlikler, her satıra bir tane. Kimlikleri tercih edin: tam olarak bir kanalla eşleşmeyen bir girdi, doğrudan mesajlar dahil bu hesabın daha yavaş yanıt vermesine neden olur. Yalnızca doğrudan mesajlara ve bahsedilenlere yanıt vermek için boş bırakın.'
+      },
       email: {
         apiKey: 'AgentMail API Anahtarı',
         apiKeyHint: 'Mevcut anahtarı korumak için boş bırakın',

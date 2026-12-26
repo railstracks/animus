@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -20,6 +21,7 @@
 #include "animus_kernel/ChannelState.h"
 #include "animus_kernel/IChannelAdapter.h"
 #include "animus_kernel/ChannelAdapters.h"
+#include "animus_kernel/tools/ToolTypes.h"
 
 namespace drogon {
 class WebSocketClient;
@@ -140,6 +142,52 @@ public:
     void SetSocialPluginProbe(std::function<bool(const std::string&)> probe) {
         m_socialPluginProbe = std::move(probe);
     }
+
+    // #415: the inbound seam for Lua-adapter channel types. ChannelManager
+    // cannot reach Lua; the kernel supplies a function that runs the
+    // adapter's `poll` action on the channel's OWN agent's VM (config keys
+    // are agent-scoped and the credentials were mirrored under that agent)
+    // and returns its ToolResult.
+    //   agentId   the channel's agent_id
+    //   type      the channel type, which is the plugin id
+    //   name      the channel's configured name, which is the instance
+    //   channelId an explicit channel to poll (a listen_channels entry), or
+    //             "" for the adapter's own sweep
+    // nullopt = no inbound for this channel: no VM for that agent, no social
+    // plugin of that type, or a plugin without a `poll` action. The kernel
+    // side logs the reason; the poll loop ends cleanly on it.
+    using SocialPoller = std::function<std::optional<ToolResult>(
+        const std::string& agentId,
+        const std::string& type,
+        const std::string& name,
+        const std::string& channelId)>;
+    void SetSocialPoller(SocialPoller poller) {
+        m_socialPoller = std::move(poller);
+    }
+
+    // #415: channel types whose inbound lane is the generic social poll
+    // loop. StartChannel starts it for these, when a poller is set.
+    static bool IsSocialPollType(const std::string& type);
+
+    // #415: one poll-and-dispatch cycle of the social poll loop, inline on
+    // the caller's thread — the cycle the loop thread runs. For a channel
+    // of a social poll type that has no loop, it polls once on a state of
+    // its own, which consecutive manual cycles share. That state does not
+    // outlive the channel's next start or stop (every public way of
+    // starting a stopped channel stops it first): the kernel's dedup memory
+    // does not cross those, and it is the adapter's own cursor that keeps a
+    // post from coming back. Safe while the loop runs: the two cannot
+    // overlap (ok stays false when a cycle is already running). The loop
+    // thread itself must not call it.
+    struct SocialPollReport {
+        bool ok{false};          // the cycle finished without a failure
+        bool supported{true};    // false: no such channel, or the adapter offers no poll
+        size_t dispatched{0};   // arrivals handed to dispatch
+        int consecutiveErrors{0};
+        int nextAttemptInSeconds{0};  // when the loop would poll again
+        std::string error;       // the first failure or skipped channel of the cycle, if any
+    };
+    SocialPollReport PollSocialChannelNow(const std::string& channelName);
 
     // --- Channel CRUD ---
     std::vector<ChannelState> ListChannels() const;
@@ -292,8 +340,18 @@ private:
         std::map<std::string, std::string> bsky_chat_watermarks;  // convoId → last seen rev
         std::chrono::steady_clock::time_point bsky_chat_next_poll;
 
+        // #415: the generic social poll loop. True while a cycle runs on
+        // this state, whoever started it (the loop thread, or
+        // PollSocialChannelNow): two cycles would race the fields above.
+        std::atomic<bool> ticking{false};
+        std::deque<std::string> socialSeenOrder;  // insertion order behind seenEventStrIds
+
         std::thread thread;
-        bool active{false};
+        // Written under m_pollersMutex by StopChannel/Shutdown, and by a loop
+        // thread for itself; read by the loop thread on every pass without
+        // that mutex. Atomic because the two sides are different threads
+        // (#415: the social poll loop wakes every second to look at it).
+        std::atomic<bool> active{false};
     };
 
     // --- Legacy connector threads (Discord/WhatsApp) ---
@@ -313,6 +371,27 @@ private:
     void BlueskyChatPollLoop(PollerState* state);
     bool BlueskyReAuth(PollerState* state);
     std::string BlueskyResolveParentCid(PollerState* state, const std::string& uri);
+
+    // --- Generic social poll loop (#415) ---
+    // One call through the seam, classified. `digest` is the adapter's answer
+    // when Kind::Digest: an object whose `posts` this loop can read.
+    struct SocialPollOutcome {
+        enum class Kind { Digest, Failed, Unsupported };
+        Kind kind{Kind::Failed};
+        Json::Value digest;
+        std::string error;
+    };
+    SocialPollOutcome SocialPollCall(PollerState* state, const std::string& channelId);
+    // Gate, dedup and dispatch one digest; returns the arrival count.
+    size_t DispatchSocialDigest(PollerState* state, const Json::Value& digest,
+                                bool fromListen);
+    void SocialPollLoop(PollerState* state);
+    // One cycle: the listen_channels polls, the adapter's sweep, dispatch,
+    // then the next attempt time. Holds no manager mutex while it runs —
+    // dispatch may call back into this manager. Returns false only when the
+    // adapter offers no inbound for the channel (the state is marked
+    // inactive); a cycle already running leaves ok false and returns true.
+    bool SocialPollTick(PollerState* state, SocialPollReport* report);
 
     // --- Session dispatch ---
     void DispatchToSession(PollerState* state,
@@ -363,13 +442,17 @@ private:
     SessionQueryCallback m_sessionQuery;
     ChannelSendFailureCallback m_sendFailureCb;
     std::function<bool(const std::string&)> m_socialPluginProbe;  // #144
+    SocialPoller m_socialPoller;  // #415
 
     // All channel states (loaded from config store)
     std::unordered_map<std::string, ChannelState> m_channels;
     mutable std::mutex m_channelsMutex;
 
-    // Poller runtimes — legacy path for Discord/WhatsApp only
-    std::unordered_map<std::string, std::unique_ptr<PollerState>> m_pollers;
+    // Poller runtimes — legacy path for Discord/WhatsApp, plus the generic
+    // social poll loop (#415). Shared ownership: a cycle started by
+    // PollSocialChannelNow keeps its state alive after StopChannel or
+    // Shutdown has dropped it from this map.
+    std::unordered_map<std::string, std::shared_ptr<PollerState>> m_pollers;
     mutable std::mutex m_pollersMutex;
 
     // Adapter instances — for connectors migrated to IChannelAdapter

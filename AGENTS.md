@@ -13,7 +13,7 @@ Animus is a **modular C++ runtime** for AI agents — designed to be lightweight
 - **Session**: long-lived conversation container. Persisted in SQLite or PostgreSQL. Survives restarts. Supports compaction.
 - **ChainRunner**: executes one activation (event → response) — assembles prompt, calls LLM, processes tool calls, enforces budgets.
 - **PromptAssembler**: composes system prompt + session history + compaction summaries + active memory + context providers into the final LLM request.
-- **ChannelManager**: unified communication layer — IRC, Telegram, VK, Bluesky, Mastodon. One dispatch path for all platforms.
+- **ChannelManager**: unified communication layer — IRC, Telegram, VK, Bluesky, Mastodon, Mattermost. One dispatch path for all platforms. Mattermost is the first type on the generic social poll loop (#415): `StartChannel` polls its Lua adapter's `poll` on a cadence and dispatches what it surfaces; every other type keeps its own path.
 
 ## Architecture
 

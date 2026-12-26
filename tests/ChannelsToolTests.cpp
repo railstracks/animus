@@ -6,6 +6,7 @@
 #include "animus_kernel/lua/LuaToolHandler.h"
 #include "animus_kernel/tools/HttpClient.h"
 #include "animus_kernel/ChannelManager.h"
+#include "animus_kernel/ChannelContextStore.h"
 #include "animus_kernel/ChannelState.h"
 
 #include <filesystem>
@@ -396,6 +397,255 @@ return "registered"
         if (entry.get("type", "").asString() == "bluesky") luaAdapterListed = true;
     }
     Assert(luaAdapterListed, "registered Lua-backed adapter should be listed");
+
+    std::cerr << " done\n";
+}
+
+// ============================================================================
+// #415: a Mattermost direct message is answered with action=post. The
+// adapter's post needs the direct channel's id, which the model is never
+// shown; ChannelsTool fills it from the session's latest arrival. Same
+// trust boundary as the reply fill: missing fields only, explicit args
+// always win. And narrower on purpose — only where the latest arrival IS a
+// Mattermost direct message; anywhere else a post goes out as written.
+//
+// The Lua plugins here stand in for adapters and refuse what the real ones
+// refuse, so a field the fill left out surfaces as the adapter's own error
+// — with everything it did receive listed inside the brackets.
+// ============================================================================
+void TestMattermostDirectMessagePostFill() {
+    std::cerr << "  TestMattermostDirectMessagePostFill (#415)...";
+
+    ToolRegistry tools;
+    HttpClient http;
+    auto social = std::make_unique<ChannelsTool>();
+    ChannelsTool* socialPtr = social.get();
+    tools.Register(std::move(social));
+
+    LuaState::Config config;
+    config.agentId = "agent-a";
+    config.instructionLimit = 1'000'000;
+    LuaState lua(config, tools, http);
+
+    // "mattermost" is the channel the fill is for; "othernet" shows that
+    // the fill is offered nowhere else.
+    std::string script = R"lua(
+local function adapter(args)
+    local keys = {}
+    for k, v in pairs(args) do keys[#keys + 1] = k .. "=" .. tostring(v) end
+    table.sort(keys)
+    local seen = table.concat(keys, " ")
+    if args.action == "post" and (args.channel_id == nil or args.channel_id == "") then
+        return { success = false, error = "post: channel_id is required [" .. seen .. "]" }
+    end
+    if args.action == "reply" and (args.post_id == nil or args.post_id == "") then
+        return { success = false, error = "reply: post_id is required [" .. seen .. "]" }
+    end
+    return { success = true, output = seen }
+end
+local schema = {
+    post = {
+        { name = "channel_id", type = "string", required = true },
+        { name = "content", type = "string", required = true }
+    },
+    reply = {
+        { name = "post_id", type = "string", required = true },
+        { name = "root_id", type = "string", required = false },
+        { name = "content", type = "string", required = true }
+    }
+}
+animus.register_social({
+    id = "mattermost", name = "Mattermost", capabilities = {"read", "write"},
+    actions = {"post", "reply"}, schema = schema, handler = adapter
+})
+animus.register_social({
+    id = "othernet", name = "Othernet", capabilities = {"read", "write"},
+    actions = {"post", "reply"}, schema = schema, handler = adapter
+})
+return "registered"
+)lua";
+
+    const std::string registered = lua.Eval(script, "test");
+    Assert(registered.find("registered") != std::string::npos,
+           "registration should succeed, got: " + registered);
+
+    // Wire the plugins into the composite the way AgentKernel does.
+    for (const auto& plugin : lua.GetRegisteredPlugins()) {
+        if (plugin.type != "social") continue;
+        CompositePlugin cp;
+        cp.id = plugin.id;
+        cp.name = plugin.name;
+        cp.capabilities = plugin.capabilities;
+        cp.actionSchemas = plugin.actionSchemas;
+
+        const std::string adapterId = plugin.id;
+        IToolHandler* handlerPtr = plugin.handler.get();
+        cp.handler = [adapterId, handlerPtr](const ToolCall& call) -> ToolResult {
+            Json::Value args = ParseResult(call.arguments);
+            args["adapter_id"] = adapterId;
+            Json::StreamWriterBuilder wb;
+            wb.settings_["indentation"] = "";
+            ToolCall routedCall = call;
+            routedCall.arguments = Json::writeString(wb, args);
+            return handlerPtr->Execute(routedCall);
+        };
+        socialPtr->RegisterPlugin(cp);
+    }
+    socialPtr->FinalizeSchema();
+
+    char dbTpl[] = "/tmp/animus_ct_mm_fill_XXXXXX";
+    const int dbFd = mkstemp(dbTpl);
+    if (dbFd >= 0) close(dbFd);
+    const std::string dbPath = std::string(dbTpl) + ".db";
+    {
+        SqliteDataStore dataStore(dbPath);
+        ChannelContextStore store(&dataStore);
+        socialPtr->SetChannelContextStore(&store);
+
+        // An arrival as this channel stores it: a direct message under
+        // "peer:<channel id>", a channel post under "post:<message id>"
+        // (ChannelManager::DispatchToSession), with the same ids on the
+        // agent's copy of it (AgentKernel's dispatch path).
+        const std::string dmSession = "chat:mm:chan-d";
+        const std::string wallSession = "wall:mm:m9";
+        auto storeArrival = [&](const std::string& session, const std::string& type,
+                                const std::string& messageType,
+                                const std::string& peerId, const std::string& postId,
+                                const std::string& rootId) {
+            ChannelArrival arrival;
+            arrival.session_key = session;
+            arrival.agent_id = "agent-a";
+            arrival.channel_type = type;
+            arrival.channel_name = "mm";
+            arrival.platform_id = type + ":mm";
+            arrival.message_type = messageType;
+            arrival.delivery = "tool";
+            arrival.peer_id = peerId;
+            arrival.post_id = postId;
+            arrival.thread_root_id = rootId;
+            arrival.source_message_id = postId.empty() ? peerId : postId;
+            store.AddArrival(arrival);
+        };
+
+        // The kernel injects the session into every tool call; the model
+        // wrote only the action and the text.
+        const std::string dmCall =
+            R"({"action":"post","content":"Hi!","__session_key":"chat:mm:chan-d",)"
+            R"("__agent_id":"agent-a"})";
+
+        // 1. A direct message: channel_id and platform_id are filled.
+        storeArrival(dmSession, "mattermost", "chat", "chan-d", "", "");
+        ToolCall call;
+        call.id = "mm-dm-post";
+        call.arguments = dmCall;
+        auto r = socialPtr->Execute(call);
+        Assert(r.success,
+               "a direct message answered with post succeeds once channel_id is filled, error: " +
+                   r.error);
+        Assert(r.output.find("channel_id=chan-d") != std::string::npos,
+               "channel_id is the direct channel — the arrival's peer_id, got: " + r.output);
+        Assert(r.output.find("platform_id=mattermost:mm") != std::string::npos,
+               "platform_id is filled from the arrival, got: " + r.output);
+        Assert(r.output.find("content=Hi!") != std::string::npos,
+               "the model's text is untouched, got: " + r.output);
+        Assert(r.output.find("post_id=") == std::string::npos,
+               "a post must not pick up the reply-only fields, got: " + r.output);
+
+        // 2. Explicit args always win.
+        call.id = "mm-dm-post-explicit";
+        call.arguments =
+            R"({"action":"post","content":"Hi!","channel_id":"chan-other",)"
+            R"("platform_id":"mattermost:other","__session_key":"chat:mm:chan-d",)"
+            R"("__agent_id":"agent-a"})";
+        r = socialPtr->Execute(call);
+        Assert(r.success, "an explicit post succeeds, error: " + r.error);
+        Assert(r.output.find("channel_id=chan-other") != std::string::npos &&
+                   r.output.find("channel_id=chan-d") == std::string::npos,
+               "an explicit channel_id is not overwritten, got: " + r.output);
+        Assert(r.output.find("platform_id=mattermost:other") != std::string::npos,
+               "an explicit platform_id is not overwritten, got: " + r.output);
+
+        // 3. An empty channel_id counts as missing.
+        call.id = "mm-dm-post-empty";
+        call.arguments =
+            R"({"action":"post","content":"Hi!","channel_id":"",)"
+            R"("__session_key":"chat:mm:chan-d","__agent_id":"agent-a"})";
+        r = socialPtr->Execute(call);
+        Assert(r.success && r.output.find("channel_id=chan-d") != std::string::npos,
+               "an empty channel_id is a missing one, error: " + r.error + " got: " + r.output);
+
+        // 4. The latest arrival decides: a newer direct message in another
+        //    direct channel is the one answered.
+        storeArrival(dmSession, "mattermost", "chat", "chan-e", "", "");
+        call.id = "mm-dm-post-newer";
+        call.arguments = dmCall;
+        r = socialPtr->Execute(call);
+        Assert(r.success && r.output.find("channel_id=chan-e") != std::string::npos &&
+                   r.output.find("channel_id=chan-d") == std::string::npos,
+               "the latest arrival's channel is filled, not an older one's, error: " + r.error +
+                   " got: " + r.output);
+
+        // 5. The latest arrival is a channel post: a post is NOT filled — it
+        //    goes out as written, and the adapter's own error stands.
+        storeArrival(wallSession, "mattermost", "wall", "", "m9", "m7");
+        call.id = "mm-wall-post";
+        call.arguments =
+            R"({"action":"post","content":"Hi!","platform_id":"mattermost:mm",)"
+            R"("__session_key":"wall:mm:m9","__agent_id":"agent-a"})";
+        r = socialPtr->Execute(call);
+        Assert(!r.success, "a post after a channel post is the model's to address");
+        Assert(r.error.find("channel_id is required") != std::string::npos,
+               "the adapter's own refusal stands, got: " + r.error);
+        Assert(r.error.find("channel_id=") == std::string::npos,
+               "and nothing was filled for it, got: " + r.error);
+
+        // 6. That channel post is answered with reply: the reply fill gives
+        //    post_id and root_id (the arrival's thread root).
+        call.id = "mm-wall-reply";
+        call.arguments =
+            R"({"action":"reply","content":"Hi!","__session_key":"wall:mm:m9",)"
+            R"("__agent_id":"agent-a"})";
+        r = socialPtr->Execute(call);
+        Assert(r.success, "a channel post answered with reply succeeds, error: " + r.error);
+        Assert(r.output.find("post_id=m9") != std::string::npos &&
+                   r.output.find("root_id=m7") != std::string::npos,
+               "post_id is the arrival's post and root_id its thread root, got: " + r.output);
+        Assert(r.output.find("platform_id=mattermost:mm") != std::string::npos,
+               "platform_id is filled from the arrival, got: " + r.output);
+
+        // 7. A post that starts its own thread is its own root.
+        storeArrival("wall:mm:m3", "mattermost", "wall", "", "m3", "");
+        call.id = "mm-wall-reply-root";
+        call.arguments =
+            R"({"action":"reply","content":"Hi!","__session_key":"wall:mm:m3",)"
+            R"("__agent_id":"agent-a"})";
+        r = socialPtr->Execute(call);
+        Assert(r.success && r.output.find("post_id=m3") != std::string::npos &&
+                   r.output.find("root_id=m3") != std::string::npos,
+               "a reply to a thread root carries the post as its own root, error: " + r.error +
+                   " got: " + r.output);
+
+        // 8. Another platform's direct message is not filled: only
+        //    Mattermost answers a direct message with post.
+        storeArrival("chat:mm:5", "othernet", "chat", "5", "", "");
+        call.id = "othernet-dm-post";
+        call.arguments =
+            R"({"action":"post","content":"Hi!","platform_id":"othernet:mm",)"
+            R"("__session_key":"chat:mm:5","__agent_id":"agent-a"})";
+        r = socialPtr->Execute(call);
+        Assert(!r.success && r.error.find("channel_id is required") != std::string::npos &&
+                   r.error.find("channel_id=5") == std::string::npos,
+               "a direct message on another platform does not get the fill, got: " + r.error);
+
+        // 9. No session in the call: nothing to fill from.
+        call.id = "mm-dm-post-no-session";
+        call.arguments = R"({"action":"post","content":"Hi!","platform_id":"mattermost:mm"})";
+        r = socialPtr->Execute(call);
+        Assert(!r.success && r.error.find("channel_id is required") != std::string::npos,
+               "without a session there is no latest arrival to fill from, got: " + r.error);
+    }
+    std::filesystem::remove(dbPath);
+    std::filesystem::remove(dbTpl);
 
     std::cerr << " done\n";
 }
@@ -891,6 +1141,7 @@ int main() {
     TestChannelsToolUnknownPlatform();
     TestChannelsToolMissingAction();
     TestChannelsToolWithLuaAdapter();
+    TestMattermostDirectMessagePostFill();
     TestIrcBridgeInferenceAndGate();
 #ifdef ANIMUS_WITH_CALLS
     TestSayDescriptionAsksForSentences();

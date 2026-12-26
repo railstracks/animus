@@ -74,6 +74,16 @@ export const channels = {
         instanceUrl: 'URL de la instancia',
         pollInterval: 'Intervalo de sondeo (segundos)'
       },
+      mattermost: {
+        accessToken: 'Token de acceso',
+        accessTokenHint: 'Dejar vacío para conservar el token actual',
+        serverUrl: 'URL del servidor',
+        pollInterval: 'Intervalo de sondeo (segundos)',
+        respondToDm: 'Responder a mensajes directos',
+        respondToMentions: 'Responder a las menciones',
+        respondToChannels: 'Responder a cualquier mensaje en canales rastreados',
+        respondToChannelsHint: 'Nombres de canal o ID, uno por línea. Prefiera los ID: una entrada que no corresponda exactamente a un canal hace que esta cuenta responda más despacio, incluidos los mensajes directos. Déjelo vacío para responder solo a mensajes directos y menciones.'
+      },
       email: {
         apiKey: 'Clave API de AgentMail',
         apiKeyHint: 'Déjelo vacío para mantener la clave actual',
