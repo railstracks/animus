@@ -286,7 +286,8 @@ local function app_error(status, id, message, headers)
     return resp(status, json.encode({ id = id, message = message, detailed_error = "",
         request_id = "", status_code = status }), headers)
 end
--- GET /api/v4/user's answer to a revoked or absent token — captured.
+-- GET /api/v4/users/me's answer to an absent token, captured; the mock
+-- answers a revoked token the same way.
 local function captured_401()
     return resp(401, '{"id":"api.context.session_expired.app_error","message":"Invalid or expired session, please login again.","detailed_error":"","request_id":"","status_code":401}')
 end
@@ -420,7 +421,7 @@ end
 local function serve_default()
     mock_clear()
 
-    on("GET", "/api/v4/user", function(url, headers)
+    on("GET", "/api/v4/users/me", function(url, headers)
         local token = bearer(headers)
         if token == TOKEN_A then return resp(200, json.encode(USERS[ME_ID])) end
         if token == TOKEN_B then return resp(200, json.encode(USERS[ME2_ID])) end
@@ -805,7 +806,7 @@ check("the account is cached for later calls", cfg("self_id") == ME_ID and cfg("
 
 calls = {}
 call("verify")
-check("a cached account is still confirmed live (verify always reads the user)", #sent("GET", "/api/v4/user") == 1)
+check("a cached account is still confirmed live (verify always reads the user)", #sent("GET", "/api/v4/users/me") == 1)
 
 reset()
 client_config.MaxPostSize = "4000"          -- the client config carries it as a string
@@ -845,7 +846,7 @@ setcfg("access_token", TOKEN_B)
 calls = {}
 r = call("react", { post_id = P(5), emoji = "eyes" })
 check("a rotated token re-reads the account before anything else", r.success == true and #calls == 2
-    and calls[1].method == "GET" and calls[1].url == BASE .. "/api/v4/user"
+    and calls[1].method == "GET" and calls[1].url == BASE .. "/api/v4/users/me"
     and calls[2].method == "POST", tostring(#calls) .. " " .. tostring(r.error))
 check("…and acts as the NEW account", body_of(calls[2]).user_id == ME2_ID, body_of(calls[2]).user_id)
 check("…never as the old one", body_of(calls[2]).user_id ~= ME_ID)
@@ -983,13 +984,13 @@ check("an empty 200 body is an error, not a crash", r.success == false
     and r.error == "list_channels: unexpected answer from GET /users/" .. ME_ID .. "/channels", r.error)
 
 reset()
-on("GET", "/api/v4/user", function() return resp(200, "not json") end)
+on("GET", "/api/v4/users/me", function() return resp(200, "not json") end)
 r = call("poll", { channel_id = "town-square" })
 check("an account record that is not JSON is an error, not a crash", r.success == false
     and r.error:find("could not read the account", 1, true), r.error)
 
 reset()
-on("GET", "/api/v4/user", function() return resp(200, '{"username":"noid"}') end)
+on("GET", "/api/v4/users/me", function() return resp(200, '{"username":"noid"}') end)
 r = call("verify")
 check("an account record without an id is an error, not a crash", r.success == false
     and r.error:find("could not read the account", 1, true), r.error)
@@ -1022,7 +1023,7 @@ r = call("post", { channel_id = "quiet", content = "psst" })
 check("a channel NAME resolves among the account's channels", r.success == true
     and body_of(sent("POST", "/api/v4/posts")[1]).channel_id == CH_EMPTY, r.error)
 check("…by reading the account once, the member list and the teams — four requests in all",
-    #sent("GET", "/api/v4/user") == 1
+    #sent("GET", "/api/v4/users/me") == 1
     and #sent("GET", "/api/v4/users/" .. ME_ID .. "/channels") == 1
     and #sent("GET", "/api/v4/users/" .. ME_ID .. "/teams") == 1 and #calls == 4, #calls)
 check("…and the summary then names the channel by team and name",
@@ -1036,7 +1037,7 @@ r = call("post", { channel_id = "general", team_name = "lab", content = "this on
 check("team_name settles it", r.success == true
     and body_of(sent("POST", "/api/v4/posts")[2]).channel_id == CH_G2, r.error)
 check("…a name is resolved afresh each time — membership can change — but the account is read once",
-    #sent("GET", "/api/v4/users/" .. ME_ID .. "/channels") == 3 and #sent("GET", "/api/v4/user") == 1,
+    #sent("GET", "/api/v4/users/" .. ME_ID .. "/channels") == 3 and #sent("GET", "/api/v4/users/me") == 1,
     #sent("GET", "/api/v4/users/" .. ME_ID .. "/channels"))
 r = call("post", { channel_id = "general", team_name = "nowhere", content = "x" })
 check("a name that exists — but not in that team — says exactly that", r.success == false
@@ -1692,7 +1693,9 @@ check("a sweep in which every channel refuses the read is a failed poll", r.succ
 
 -- ---------------------------------------------------------------------------
 print("== every request of the run ==")
-local noauth, hasme, badbase = 0, 0, 0
+local noauth, hasme, acct, badbase = 0, 0, 0, 0
+-- The one route that takes the literal me: reading the account.
+local ACCOUNT_ROUTE = "/api/v4/users/me"
 -- The header a request must carry: the scheme and a token this harness
 -- configured — TOKEN_A, TOKEN_B after the rotation, TOKEN_OLD in the 401 test.
 local function known_auth(h)
@@ -1701,14 +1704,19 @@ local function known_auth(h)
 end
 for _, c in ipairs(every) do
     if not known_auth(c.headers.Authorization) then noauth = noauth + 1 end
-    if ("/" .. c.url:match("^[^?]*") .. "/"):find("/me/", 1, true) then hasme = hasme + 1 end
+    if c.url:match("^[^?]*") == BASE .. ACCOUNT_ROUTE then
+        acct = acct + 1
+    elseif ("/" .. c.url:match("^[^?]*") .. "/"):find("/me/", 1, true) then
+        hasme = hasme + 1
+    end
     if c.url:sub(1, #BASE) ~= BASE then badbase = badbase + 1 end
 end
 for _, u in ipairs(every_upload) do
     if not known_auth(u.opts.headers.Authorization) then noauth = noauth + 1 end
 end
 check("every request carried the token it was configured with (" .. (#every + #every_upload) .. " requests)", noauth == 0, noauth)
-check("the literal me never appears in a path — the real id is resolved first", hasme == 0, hasme)
+check("the literal me appears in one path only, the account route (" .. acct .. " reads); everywhere else the real id is resolved first",
+    hasme == 0 and acct > 0, hasme .. " elsewhere, " .. acct .. " account reads")
 check("every request went to the configured server", badbase == 0, badbase)
 
 -- ---------------------------------------------------------------------------

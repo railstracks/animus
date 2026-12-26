@@ -17,7 +17,7 @@
 -- Auth: one static token (a personal access token or a bot-account token)
 -- in `access_token`, sent as "Authorization: Bearer <token>". Some routes
 -- take the literal "me" in place of a user id and some refuse it (join,
--- react), so the account's REAL id is read once from GET /api/v4/user and
+-- react), so the account's REAL id is read once from GET /api/v4/users/me and
 -- used everywhere.
 --
 -- Channel config — every key is already mirrored by the kernel
@@ -367,14 +367,14 @@ local function resolve_self(platform_id)
         return { id = id, username = username }
     end
 
-    local resp = api(platform_id, "GET", { "user" })
+    local resp = api(platform_id, "GET", { "users", "me" })
     if resp.status ~= 200 then
-        return nil, fail_for("reading the account (GET /api/v4/user)", resp)
+        return nil, fail_for("reading the account (GET /api/v4/users/me)", resp)
     end
     local data = json_decode_safe(resp.body)
     if type(data) ~= "table" or type(data.id) ~= "string" or data.id == "" then
         return nil, { success = false,
-            error = "could not read the account from GET /api/v4/user: " .. truncate(tostring(resp.body), 300) }
+            error = "could not read the account from GET /api/v4/users/me: " .. truncate(tostring(resp.body), 300) }
     end
     config.set(cfg_key(platform_id, "self_id"), data.id)
     config.set(cfg_key(platform_id, "self_username"), data.username or "")
@@ -1549,11 +1549,11 @@ local function do_verify(args)
     local self, err = resolve_self(platform_id)
     if not self then return err end
 
-    local resp = api(platform_id, "GET", { "user" })
+    local resp = api(platform_id, "GET", { "users", "me" })
     if resp.status ~= 200 then return fail_for("verify", resp) end
     local user = json_decode_safe(resp.body)
     if type(user) ~= "table" then
-        return { success = false, error = "verify: unexpected answer from GET /api/v4/user" }
+        return { success = false, error = "verify: unexpected answer from GET /api/v4/users/me" }
     end
 
     local teams = {}
