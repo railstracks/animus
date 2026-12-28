@@ -1,5 +1,7 @@
 #include "animus_kernel/interfaces/IrcInterface.h"
 
+#include "animus_kernel/Utf8Text.h"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -266,8 +268,13 @@ std::string ConvertMarkerPairs(const std::string& text, const std::string& marke
 
 }  // namespace
 
+// #420: the sweep above removes control bytes and says nothing about UTF-8.
+// Text that is not well-formed (a peer on a legacy encoding, an older build
+// that split a character across two PRIVMSGs) has its ill-formed
+// subsequences replaced with U+FFFD before it can reach a session turn, where
+// it would make every later model request fail.
 std::optional<std::string> IrcInterfaceRuntime::NormalizeIncomingText(
-    const std::string& text) {
+    const std::string& text, std::size_t* repairedUtf8) {
     std::string t = text;
     if (!t.empty() && t.front() == '\001') {
         // CTCP frame: \001COMMAND args...\001
@@ -287,13 +294,13 @@ std::optional<std::string> IrcInterfaceRuntime::NormalizeIncomingText(
         std::transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
         if (cmd == "ACTION") {
             if (t.empty()) return std::nullopt;  // bare /me carries nothing
-            return std::string("* ") + FormatIrcCodes(t);
+            return Utf8Text::Sanitize(std::string("* ") + FormatIrcCodes(t), repairedUtf8);
         }
         // VERSION, PING, FINGER, TIME, DCC, CLIENTINFO, ... — machine
         // probes, not conversation. Dropped; caller logs.
         return std::nullopt;
     }
-    return FormatIrcCodes(t);
+    return Utf8Text::Sanitize(FormatIrcCodes(t), repairedUtf8);
 }
 
 std::string IrcInterfaceRuntime::MarkdownToIrcFormat(const std::string& text) {
@@ -308,6 +315,22 @@ std::string IrcInterfaceRuntime::ActionFrame(const std::string& chunk) {
     return "\001ACTION " + chunk + "\001";
 }
 
+std::vector<std::string> IrcInterfaceRuntime::SplitForWire(const std::string& body,
+                                                           std::size_t maxChunk) {
+    // #420: `substr(pos, maxChunk)` counted bytes, so a cut inside a multi-byte
+    // character sent one PRIVMSG ending in a lead byte and the next starting
+    // with its continuation bytes. The receiving side stored both, and every
+    // model request from that session was rejected from then on.
+    std::vector<std::string> chunks;
+    for (std::size_t pos = 0; pos < body.size();) {
+        std::size_t len = Utf8Text::PrefixLength(body, pos, maxChunk);
+        if (len == 0) len = 1;  // only reachable with a maxChunk below 4
+        chunks.push_back(body.substr(pos, len));
+        pos += len;
+    }
+    return chunks;
+}
+
 bool IrcInterfaceRuntime::SendAction(const std::string& target,
                                      const std::string& message) {
     if (target.empty() || message.empty()) {
@@ -317,8 +340,7 @@ bool IrcInterfaceRuntime::SendAction(const std::string& target,
     std::replace(body.begin(), body.end(), '\r', ' ');
     std::replace(body.begin(), body.end(), '\n', ' ');
     const std::size_t maxChunk = 380;  // conservative under RFC line limit.
-    for (std::size_t pos = 0; pos < body.size(); pos += maxChunk) {
-        const std::string chunk = body.substr(pos, maxChunk);
+    for (const std::string& chunk : SplitForWire(body, maxChunk)) {
         if (!SendRaw("PRIVMSG " + target + " :" + ActionFrame(chunk))) {
             return false;
         }
@@ -379,7 +401,7 @@ std::optional<std::string> IrcInterfaceRuntime::BuildPartCommand(const std::stri
                                                                  const std::string& reason) {
     if (!IsValidChannelTarget(channel)) return std::nullopt;
     std::string neutral = NeutralizeControlBytes(reason);
-    if (neutral.size() > 300) neutral.resize(300);  // stay under the 512-byte wire limit
+    Utf8Text::Truncate(neutral, 300);  // stay under the 512-byte wire limit, on a character boundary (#420)
     std::string cmd = "PART " + channel;
     if (!neutral.empty()) cmd += " :" + neutral;
     return cmd;
@@ -405,8 +427,7 @@ bool IrcInterfaceRuntime::SendPrivmsg(const std::string& target, const std::stri
     std::replace(body.begin(), body.end(), '\r', ' ');
     std::replace(body.begin(), body.end(), '\n', ' ');
     const std::size_t maxChunk = 380; // conservative under RFC line limit.
-    for (std::size_t pos = 0; pos < body.size(); pos += maxChunk) {
-        const std::string chunk = body.substr(pos, maxChunk);
+    for (const std::string& chunk : SplitForWire(body, maxChunk)) {
         if (!SendRaw("PRIVMSG " + target + " :" + chunk)) {
             return false;
         }
@@ -617,6 +638,23 @@ bool IrcInterfaceRuntime::ConnectAndRun(std::string* error) {
 // HandleLine — dispatch a single IRC line
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// #420: nick, target and text all reach the session turn (the adapter's label
+// is built from nick and target), so each is made well-formed before it leaves
+// the interface. A well-formed field is returned unchanged.
+std::string RepairUtf8Field(const std::string& field, const char* what) {
+    if (Utf8Text::IsValid(field)) return field;
+    std::size_t count = 0;
+    std::string out = Utf8Text::Sanitize(field, &count);
+    std::cerr << "[irc] repaired ill-formed UTF-8 in the " << what
+              << " (" << count << " ill-formed sequence(s) replaced with U+FFFD)"
+              << std::endl;
+    return out;
+}
+
+}  // namespace
+
 void IrcInterfaceRuntime::HandleLine(const std::string& line, bool* joined) {
     const ParsedLine parsed = ParseLine(line);
 
@@ -677,17 +715,24 @@ void IrcInterfaceRuntime::HandleLine(const std::string& line, bool* joined) {
     if ((!isPrivmsg && !isNotice) || parsed.params.empty() || parsed.trailing.empty()) {
         return;
     }
-    const std::string sourceNick = NickFromPrefix(parsed.prefix);
-    const std::string target = parsed.params.front();
+    const std::string sourceNick = RepairUtf8Field(NickFromPrefix(parsed.prefix), "sender nick");
+    const std::string target = RepairUtf8Field(parsed.params.front(), "target");
     if (sourceNick.empty() || target.empty()) {
         return;
     }
     if (m_messageCallback) {
-        const auto normalized = NormalizeIncomingText(parsed.trailing);
+        std::size_t repaired = 0;
+        const auto normalized = NormalizeIncomingText(parsed.trailing, &repaired);
         if (!normalized) {
             std::cerr << "[irc] dropped CTCP from " << sourceNick << ": "
-                      << parsed.trailing.substr(0, 40) << std::endl;
+                      << Utf8Text::Sanitize(Utf8Text::Prefix(parsed.trailing, 40)) << std::endl;
             return;
+        }
+        if (repaired > 0) {
+            std::cerr << "[irc] repaired ill-formed UTF-8 from " << sourceNick
+                      << " to " << target << ": " << repaired
+                      << " ill-formed sequence(s) replaced with U+FFFD"
+                      << std::endl;
         }
         m_messageCallback(sourceNick, target, *normalized, isNotice);
     }

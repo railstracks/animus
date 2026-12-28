@@ -491,7 +491,11 @@ void SqliteSessionStore::PersistSession(const Session& s) {
         "last_active_unix_ms = EXCLUDED.last_active_unix_ms, terminated = EXCLUDED.terminated, "
         "session_type = EXCLUDED.session_type");
     auto stmt = m_store->Prepare(sql);
-    if (!stmt) return;
+    if (!stmt) {
+        std::cerr << "[session-store] PersistSession: could not prepare the session upsert for session "
+                  << s.Id() << ": " << m_store->ErrMsg() << std::endl;
+        return;
+    }
 
     stmt->BindInt64(1, s.Id());
     stmt->BindText(2, s.Key().connector);
@@ -528,6 +532,8 @@ void SqliteSessionStore::PersistSession(const Session& s) {
 
     // Insert only new turns (those with turn_id > maxPersistedId)
     bool hasNewTurns = false;
+    std::size_t appended = 0;
+    std::size_t failed = 0;
     for (const auto& t : s.Turns()) {
         if (t.turn_id <= maxPersistedId) continue;
         hasNewTurns = true;
@@ -538,7 +544,14 @@ void SqliteSessionStore::PersistSession(const Session& s) {
             " thinking_content, tool_calls, tool_call_id, tool_name, "
             " intake_processed, intake_processed_at_unix_ms, token_count, is_compacted, metadata, author) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
-        if (!turnStmt) continue;
+        if (!turnStmt) {
+            // #420: a turn that is not stored exists in memory only. The log
+            // used to count every attempt as appended.
+            ++failed;
+            std::cerr << "[session-store] PersistSession: could not prepare the turn INSERT for session "
+                      << s.Id() << " turn " << t.turn_id << ": " << m_store->ErrMsg() << std::endl;
+            continue;
+        }
 
         turnStmt->BindInt64(1, s.Id());
         turnStmt->BindInt64(2, t.turn_id);
@@ -578,10 +591,28 @@ void SqliteSessionStore::PersistSession(const Session& s) {
         turnStmt->BindText(16, t.metadata);
         turnStmt->BindText(17, t.author);
 
-        turnStmt->ExecDML();
+        // #420: the result used to be discarded, and a rejected row (PostgreSQL
+        // refuses a value that is not valid UTF-8) left memory one turn ahead
+        // of the store with nothing in the log.
+        if (!turnStmt->ExecDML()) {
+            ++failed;
+            std::cerr << "[session-store] PersistSession: turn INSERT failed for session " << s.Id()
+                      << " turn " << t.turn_id << " (" << t.role << ", " << t.content.size()
+                      << " bytes): " << m_store->ErrMsg()
+                      << " -- not in the store: in memory only, so a restart loses it"
+                      << " unless a later persist stores it"
+                      << std::endl;
+            continue;
+        }
+        ++appended;
     }
 
-    if (hasNewTurns) {
+    if (failed > 0) {
+        std::cerr << "[session-store] PersistSession: appended " << appended << " of "
+                  << (appended + failed) << " new turns for session " << s.Id()
+                  << " (max_persisted was " << maxPersistedId << "), " << failed
+                  << " FAILED" << std::endl;
+    } else if (hasNewTurns) {
         std::cerr << "[session-store] PersistSession: appended new turns for session " << s.Id()
                   << " (max_persisted was " << maxPersistedId << ")" << std::endl;
     }
@@ -589,6 +620,10 @@ void SqliteSessionStore::PersistSession(const Session& s) {
     // --- Targeted UPDATE for mutable fields ---
     // is_compacted and intake_processed can change on existing turns.
     // Update them in-place rather than DELETE+re-insert.
+    // One line for the whole pass: it runs for every stored turn, so a report
+    // per turn could flood the log.
+    std::size_t updateFailed = 0;
+    std::string firstUpdateError;
     for (const auto& t : s.Turns()) {
         if (t.turn_id > maxPersistedId) continue;  // Just inserted — skip
 
@@ -596,14 +631,28 @@ void SqliteSessionStore::PersistSession(const Session& s) {
             "UPDATE session_turns SET is_compacted=?, intake_processed=?, "
             "intake_processed_at_unix_ms=?, token_count=? "
             "WHERE session_id=? AND turn_id=?");
-        if (!updStmt) continue;
+        if (!updStmt) {
+            ++updateFailed;
+            if (firstUpdateError.empty()) firstUpdateError = m_store->ErrMsg();
+            continue;
+        }
         updStmt->BindInt(1, t.is_compacted ? 1 : 0);
         updStmt->BindInt(2, t.intake_processed ? 1 : 0);
         updStmt->BindInt64(3, static_cast<int64_t>(t.intake_processed_at_unix_ms));
         updStmt->BindInt64(4, static_cast<int64_t>(t.token_count));
         updStmt->BindInt64(5, s.Id());
         updStmt->BindInt64(6, static_cast<int64_t>(t.turn_id));
-        updStmt->ExecDML();
+        if (!updStmt->ExecDML()) {
+            ++updateFailed;
+            if (firstUpdateError.empty()) {
+                firstUpdateError = "turn " + std::to_string(t.turn_id) + ": " + m_store->ErrMsg();
+            }
+        }
+    }
+    if (updateFailed > 0) {
+        std::cerr << "[session-store] PersistSession: turn UPDATE failed for " << updateFailed
+                  << " turn(s) in session " << s.Id()
+                  << " (first: " << firstUpdateError << ")" << std::endl;
     }
 
     // --- Compaction summary: upsert ---
@@ -611,21 +660,25 @@ void SqliteSessionStore::PersistSession(const Session& s) {
     {
         auto delSummary = m_store->Prepare(
             "DELETE FROM session_compaction_summaries WHERE session_id=?");
-        if (delSummary) { delSummary->BindInt64(1, s.Id()); delSummary->ExecDML(); }
+        if (!delSummary || !delSummary->BindInt64(1, s.Id()) || !delSummary->ExecDML()) {
+            std::cerr << "[session-store] PersistSession: deleting the old compaction summary failed for session "
+                      << s.Id() << ": " << m_store->ErrMsg() << std::endl;
+        }
     }
     const auto* cs = s.GetCompactionSummary();
     if (cs) {
         auto csStmt = m_store->Prepare(
             "INSERT INTO session_compaction_summaries "
             "(session_id, turn_id, role, content, unix_ms, is_summary) VALUES (?,?,?,?,?,?)");
-        if (csStmt) {
-            csStmt->BindInt64(1, s.Id());
-            csStmt->BindInt64(2, cs->turn_id);
-            csStmt->BindText(3, cs->role);
-            csStmt->BindText(4, cs->content);
-            csStmt->BindInt64(5, cs->unix_ms);
-            csStmt->BindInt64(6, cs->is_summary ? 1 : 0);
-            csStmt->ExecDML();
+        if (!csStmt || !csStmt->BindInt64(1, s.Id())
+            || !csStmt->BindInt64(2, cs->turn_id)
+            || !csStmt->BindText(3, cs->role)
+            || !csStmt->BindText(4, cs->content)
+            || !csStmt->BindInt64(5, cs->unix_ms)
+            || !csStmt->BindInt64(6, cs->is_summary ? 1 : 0)
+            || !csStmt->ExecDML()) {
+            std::cerr << "[session-store] PersistSession: compaction summary INSERT failed for session "
+                      << s.Id() << ": " << m_store->ErrMsg() << std::endl;
         }
     }
 }

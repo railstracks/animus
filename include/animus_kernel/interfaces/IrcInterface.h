@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -56,14 +57,19 @@ public:
     void Stop();
     bool SendPrivmsg(const std::string& target, const std::string& message);
 
-    // --- #204: text normalization + outbound actions ---
+    // --- #204 / #420: text normalization + outbound actions ---
     // Inbound: CTCP frames and mIRC formatting codes are converted to safe
     // markdown-ish text; no raw control byte ever reaches the message
-    // callback (raw  in stored turns kills every later LLM call with
+    // callback (raw \x01 in stored turns kills every later LLM call with
     // HTTP 400 — providers reject illegal control bytes in JSON strings).
     // Returns nullopt for non-ACTION CTCP (VERSION, PING, DCC ...): machine
     // probes that must never become conversational turns.
-    static std::optional<std::string> NormalizeIncomingText(const std::string& text);
+    // The result is well-formed UTF-8 (#420): text that arrives ill-formed
+    // (a peer on a legacy encoding, an older build that split a character)
+    // has each ill-formed subsequence replaced by U+FFFD, and
+    // `repairedUtf8`, when given, receives how many were.
+    static std::optional<std::string> NormalizeIncomingText(const std::string& text,
+                                                            std::size_t* repairedUtf8 = nullptr);
     // Outbound: markdown emphasis pairs -> IRC formatting codes.
     // Conservative: non-empty inner without the marker char, no space at
     // inner edges, word boundaries for single-char markers, bullet lines
@@ -73,6 +79,13 @@ public:
     static std::string ActionFrame(const std::string& chunk);
     // Send a /me-style action message to a channel or nick.
     bool SendAction(const std::string& target, const std::string& message);
+
+    // --- #420: pieces that end on a character boundary ---
+    // The pieces SendPrivmsg and SendAction put on the wire: each at most
+    // `maxChunk` bytes and ending on a UTF-8 character boundary. A cut at a
+    // byte count can split a multi-byte character, and the receiving side then
+    // holds text that is not valid UTF-8. Joining the pieces gives `body`.
+    static std::vector<std::string> SplitForWire(const std::string& body, std::size_t maxChunk = 380);
 
     // --- #205: dynamic channel membership ---
     // Build a validated JOIN wire command. Target must be channel-shaped
