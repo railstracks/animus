@@ -1,4 +1,7 @@
+#include <algorithm>
+#include <cstdint>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -736,6 +739,157 @@ int TestAttributionHeaderRendering() {
     return 0;
 }
 
+// ============================================================================
+// #420: a turn INSERT the database rejects must be loud. In the incident a
+// turn with bytes PostgreSQL refused stayed in memory only, the store logged
+// "appended" anyway, and the agent ran on with a turn the store did not have.
+// A trigger rejects one row here the same way.
+// ============================================================================
+int TestPersistFailureIsLoud() {
+    namespace fs = std::filesystem;
+    const std::string dbPath = "/tmp/animus_session_tests_420.db";
+    std::error_code ec;
+    fs::remove(dbPath, ec);
+
+    SqliteDataStore dataStore(dbPath);
+    SqliteSessionStore store(&dataStore, "");
+    const std::string trigger =
+        "CREATE TRIGGER IF NOT EXISTS reject_turn_420 BEFORE INSERT ON session_turns "
+        "WHEN NEW.content LIKE '%REJECT-420%' "
+        "BEGIN SELECT RAISE(ABORT, 'rejected by the test trigger'); END";
+    const std::string dropTrigger = "DROP TRIGGER IF EXISTS reject_turn_420";
+    if (!dataStore.Exec(trigger)) {
+        return Fail(61, "#420 could not install the rejecting trigger");
+    }
+
+    auto addTurn = [](Session& session, const char* role, const std::string& content) {
+        SessionTurn turn;
+        turn.role = role;
+        turn.content = content;
+        turn.unix_ms = 1770000000000ULL;
+        session.AddTurn(std::move(turn));
+    };
+    // What the store holds, read from SQL rather than from the cached session.
+    auto storedContents = [&store](SessionId id) {
+        std::vector<std::string> contents;
+        const auto page = store.GetSessionTurnsPage(id, 0, 50);
+        if (page.found) {
+            for (const auto& turn : page.items) contents.push_back(turn.content);
+        }
+        return contents;
+    };
+    auto flushCapturing = [&store](SessionId id) {
+        std::ostringstream captured;
+        std::streambuf* previous = std::cerr.rdbuf(captured.rdbuf());
+        store.FlushSession(id);
+        std::cerr.rdbuf(previous);
+        return captured.str();
+    };
+    auto contains = [](const std::vector<std::string>& rows, const std::string& content) {
+        return std::find(rows.begin(), rows.end(), content) != rows.end();
+    };
+
+    int failures = 0;
+
+    // The incident's shape: one rejected turn between two stored ones.
+    auto session = store.GetOrCreate(SessionKey{"test", "persist_failure_420", ""});
+    if (!session) return Fail(62, "#420 expected a session");
+    const SessionId id = session->Id();
+    const std::string one = "stored turn one";
+    const std::string refused = "REJECT-420 turn the database refuses";
+    const std::string three = "stored turn three";
+    addTurn(*session, "user", one);
+    addTurn(*session, "user", refused);
+    addTurn(*session, "assistant", three);
+    const std::uint64_t refusedId = session->Turns()[1].turn_id;
+
+    const std::string log = flushCapturing(id);
+    const std::string turnLine = "turn INSERT failed for session " + std::to_string(id) +
+                                 " turn " + std::to_string(refusedId) + " ";
+    const std::string summary = "appended 2 of 3 new turns for session " + std::to_string(id);
+    if (log.find(turnLine) == std::string::npos) {
+        std::cerr << "#420 the rejected turn is not named in the log:\n" << log;
+        ++failures;
+    }
+    if (log.find("rejected by the test trigger") == std::string::npos) {  // the database's own reason
+        std::cerr << "#420 the database's reason is missing from the log:\n" << log;
+        ++failures;
+    }
+    if (log.find(summary) == std::string::npos || log.find("1 FAILED") == std::string::npos) {
+        std::cerr << "#420 expected '" << summary << " ... 1 FAILED', got:\n" << log;
+        ++failures;
+    }
+    if (log.find("appended new turns for session") != std::string::npos) {
+        std::cerr << "#420 the success line was printed although a turn failed:\n" << log;
+        ++failures;
+    }
+    std::vector<std::string> stored = storedContents(id);
+    if (stored.size() != 2 || !contains(stored, one) || !contains(stored, three) ||
+        contains(stored, refused)) {
+        std::cerr << "#420 expected turns one and three in the store, got " << stored.size()
+                  << " row(s)\n";
+        ++failures;
+    }
+
+    // The database still refusing: the next persist reports it just as
+    // loudly. On SQLite the session upsert is INSERT OR REPLACE; with
+    // foreign keys on, replacing the session row cascades to its turn rows,
+    // so every persist stores the whole in-memory history again (hence
+    // "max_persisted was 0" each time). The store ends up with the same two
+    // turns, and the log with the same failure.
+    const std::string again = flushCapturing(id);
+    const std::vector<std::string> storedAgain = storedContents(id);
+    if (again.find(turnLine) == std::string::npos || again.find("1 FAILED") == std::string::npos ||
+        again.find("appended new turns for session") != std::string::npos ||
+        storedAgain.size() != 2 || !contains(storedAgain, one) || !contains(storedAgain, three) ||
+        contains(storedAgain, refused)) {
+        std::cerr << "#420 expected the second rejected persist to be loud, with the same two "
+                     "turns stored:\n"
+                  << again << "stored rows: " << storedAgain.size() << "\n";
+        ++failures;
+    }
+
+    // The database accepting again: the next persist stores all three, once
+    // each, and reports a plain append.
+    if (!dataStore.Exec(dropTrigger)) return Fail(63, "#420 could not drop the trigger");
+    const std::string healed = flushCapturing(id);
+    const std::vector<std::string> healedRows = storedContents(id);
+    auto countOf = [](const std::vector<std::string>& rows, const std::string& content) {
+        return static_cast<std::size_t>(std::count(rows.begin(), rows.end(), content));
+    };
+    if (healed.find("FAILED") != std::string::npos ||
+        healed.find("appended new turns for session " + std::to_string(id)) == std::string::npos ||
+        healedRows.size() != 3 || countOf(healedRows, one) != 1 ||
+        countOf(healedRows, refused) != 1 || countOf(healedRows, three) != 1) {
+        std::cerr << "#420 expected all three turns stored once each and reported as appended:\n"
+                  << healed << "stored rows: " << healedRows.size() << "\n";
+        ++failures;
+    }
+
+    // The rejected turn as the newest one is reported the same way.
+    auto newest = store.GetOrCreate(SessionKey{"test", "persist_newest_420", ""});
+    if (!newest) return Fail(64, "#420 expected a second session");
+    if (!dataStore.Exec(trigger)) return Fail(65, "#420 could not re-install the trigger");
+    const std::string first = "first turn";
+    const std::string newestRefused = "REJECT-420 newest turn";
+    addTurn(*newest, "user", first);
+    addTurn(*newest, "user", newestRefused);
+    const SessionId newestId = newest->Id();
+    const std::string rejected = flushCapturing(newestId);
+    const std::vector<std::string> newestRows = storedContents(newestId);
+    if (rejected.find("appended 1 of 2 new turns for session " + std::to_string(newestId)) ==
+            std::string::npos ||
+        rejected.find("1 FAILED") == std::string::npos ||
+        rejected.find("appended new turns for session") != std::string::npos ||
+        newestRows.size() != 1 || !contains(newestRows, first)) {
+        std::cerr << "#420 expected the newest turn rejected and reported:\n" << rejected
+                  << "stored rows: " << newestRows.size() << "\n";
+        ++failures;
+    }
+
+    return failures > 0 ? 69 : 0;
+}
+
 int main() {
     if (const int rc = TestSessionRoutingAndAccess(); rc != 0) {
         return rc;
@@ -774,6 +928,10 @@ int main() {
     }
 
     if (const int rc = TestAttributionHeaderRendering(); rc != 0) {
+        return rc;
+    }
+
+    if (const int rc = TestPersistFailureIsLoud(); rc != 0) {
         return rc;
     }
 

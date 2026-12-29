@@ -1,5 +1,8 @@
 #include "animus_kernel/llm/OpenAICompat.h"
 
+#include "animus_kernel/Log.h"
+#include "animus_kernel/Utf8Text.h"
+
 #include <sstream>
 
 namespace animus::kernel::llm {
@@ -99,9 +102,24 @@ std::string ExtractJsonNumber(const std::string& json, const std::string& key) {
 }
 
 std::string EscapeJson(const std::string& s) {
+  // #420: a JSON document is UTF-8. An ill-formed byte sequence sent as raw
+  // bytes makes the provider reject the whole request (HTTP 400), and because
+  // the text sits in the session, every later request that carries it the
+  // same way. Each ill-formed subsequence is replaced with U+FFFD instead,
+  // and said out loud: this is the last place that can keep one damaged turn
+  // from stopping the agent.
+  std::string repaired;
+  const std::string* text = &s;
+  if (!Utf8Text::IsValid(s)) {
+    std::size_t count = 0;
+    repaired = Utf8Text::Sanitize(s, &count);
+    text = &repaired;
+    ALOG_WARNING("llm", "request text is not valid UTF-8: replaced " << count
+                 << " ill-formed sequence(s) with U+FFFD (" << s.size() << " bytes)");
+  }
   std::string out;
-  out.reserve(s.size() + 8);
-  for (char c : s) {
+  out.reserve(text->size() + 8);
+  for (char c : *text) {
     switch (c) {
       case '"':  out += "\\\""; break;
       case '\\': out += "\\\\"; break;

@@ -4,6 +4,7 @@
 // providers (no real network calls).
 
 #include <cassert>
+#include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -19,6 +20,7 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 
+#include "animus_kernel/Log.h"
 #include "animus_kernel/llm/ILLMProvider.h"
 #include "animus_kernel/llm/LLMProviderBase.h"
 #include "animus_kernel/llm/LLMProviderConfig.h"
@@ -987,6 +989,148 @@ void TestBuildRequestBodyControlChars() {
 }
 
 // ============================================================================
+// #420: text that is not valid UTF-8 must never reach the wire JSON
+// ============================================================================
+
+std::string RawBytes(std::initializer_list<unsigned char> list) {
+  std::string out;
+  for (unsigned char b : list) out += static_cast<char>(b);
+  return out;
+}
+
+std::string HexBytes(const std::string& s) {
+  static const char* digits = "0123456789ABCDEF";
+  std::string out;
+  for (unsigned char b : s) {
+    if (!out.empty()) out += ' ';
+    out += digits[b >> 4];
+    out += digits[b & 0x0F];
+  }
+  return out;
+}
+
+// Independent of the code under test.
+bool IsWellFormedUtf8(const std::string& s) {
+  const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
+  std::size_t i = 0;
+  while (i < s.size()) {
+    const unsigned char c = p[i];
+    if (c < 0x80) {
+      i += 1;
+      continue;
+    }
+    std::size_t len;
+    unsigned int cp;
+    if ((c & 0xE0) == 0xC0) {
+      len = 2;
+      cp = c & 0x1F;
+    } else if ((c & 0xF0) == 0xE0) {
+      len = 3;
+      cp = c & 0x0F;
+    } else if ((c & 0xF8) == 0xF0) {
+      len = 4;
+      cp = c & 0x07;
+    } else {
+      return false;
+    }
+    if (i + len > s.size()) return false;
+    for (std::size_t k = 1; k < len; ++k) {
+      if ((p[i + k] & 0xC0) != 0x80) return false;
+      cp = (cp << 6) | (p[i + k] & 0x3F);
+    }
+    if (len == 2 && cp < 0x80) return false;
+    if (len == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) return false;
+    if (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) return false;
+    i += len;
+  }
+  return true;
+}
+
+void TestBuildRequestBodyInvalidUtf8() {
+  TEST("BuildOpenAIRequestBody invalid-UTF-8 containment");
+
+  // The incident's bytes: a stored turn held a lead byte (E2) followed by a
+  // newline. The old escaper passed E2 through raw and wrote the newline as
+  // the two characters backslash-n, so the provider read the backslash (0x5C)
+  // as the character's missing middle byte: "Invalid UTF-8 middle byte 0x5c".
+  const std::string replacement = RawBytes({0xEF, 0xBF, 0xBD});  // U+FFFD
+  const std::string leadThenNewline =
+      std::string("it ") + RawBytes({0xE2}) + "\n[peer]: x";
+  const std::string escaped = openai_compat::EscapeJson(leadThenNewline);
+  if (!IsWellFormedUtf8(escaped) || escaped != "it " + replacement + "\\n[peer]: x") {
+    FAIL("EscapeJson must replace the ill-formed byte with U+FFFD and keep the "
+         "newline escaped, got bytes " + HexBytes(escaped));
+    return;
+  }
+
+  const std::string farSide =
+      openai_compat::EscapeJson(RawBytes({0x80, 0x94}) + " then");
+  if (farSide != replacement + replacement + " then") {
+    FAIL("EscapeJson: two stray continuation bytes become two U+FFFD, got bytes " +
+         HexBytes(farSide));
+    return;
+  }
+
+  // Well-formed text is untouched.
+  const std::string clean = "caf" + RawBytes({0xC3, 0xA9}) + " " +
+                            RawBytes({0xE2, 0x80, 0x94}) + " " +
+                            RawBytes({0xF0, 0x9F, 0x98, 0x80});
+  if (openai_compat::EscapeJson(clean) != clean) {
+    FAIL("EscapeJson: well-formed UTF-8 passes through unchanged");
+    return;
+  }
+
+  // The repair is said out loud, and well-formed text is not reported.
+  const animus::kernel::LogLevel savedLevel = animus::kernel::GetLogLevel();
+  animus::kernel::SetLogLevel(animus::kernel::LogLevel::Warning);
+  std::ostringstream cleanCapture;
+  std::streambuf* previous = std::cerr.rdbuf(cleanCapture.rdbuf());
+  openai_compat::EscapeJson(clean);
+  std::cerr.rdbuf(previous);
+  std::ostringstream loudCapture;
+  previous = std::cerr.rdbuf(loudCapture.rdbuf());
+  openai_compat::EscapeJson(leadThenNewline);
+  std::cerr.rdbuf(previous);
+  animus::kernel::SetLogLevel(savedLevel);
+  if (cleanCapture.str().find("not valid UTF-8") != std::string::npos) {
+    FAIL("EscapeJson must not report a repair for well-formed text");
+    return;
+  }
+  if (loudCapture.str().find(
+          "not valid UTF-8: replaced 1 ill-formed sequence(s) with U+FFFD") ==
+      std::string::npos) {
+    FAIL("EscapeJson must log the repair; captured: " + loudCapture.str());
+    return;
+  }
+
+  // The request body carrying the damaged turn.
+  LLMRequest req;
+  req.model = "test-model";
+  req.stream = false;
+  LLMMessage msg;
+  msg.role = "user";
+  msg.content = leadThenNewline;
+  req.messages.push_back(msg);
+  const std::string body = openai_compat::BuildOpenAIRequestBody(req);
+  if (!IsWellFormedUtf8(body)) {
+    FAIL("body must be valid UTF-8: the damaged turn reached the wire JSON");
+    return;
+  }
+  Json::Value v;
+  Json::Reader reader;
+  if (!reader.parse(body, v)) {
+    FAIL("body must parse as JSON");
+    return;
+  }
+  const std::string roundtrip = v["messages"][0]["content"].asString();
+  if (roundtrip != "it " + replacement + "\n[peer]: x") {
+    FAIL("content must roundtrip the repaired text, got bytes " + HexBytes(roundtrip));
+    return;
+  }
+  PASS();
+}
+
+// ============================================================================
 // Main
 // ============================================================================
 
@@ -1002,6 +1146,7 @@ int main() {
   TestRegistryAvailable();
   TestMockProviderBuildRequestBody();
   TestBuildRequestBodyControlChars();
+  TestBuildRequestBodyInvalidUtf8();
   TestMockProviderParseResponse();
   TestIsSSEDone();
   TestProviderUnavailable();
